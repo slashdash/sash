@@ -12,7 +12,7 @@ keywords = ["terminal", "quake", "dropdown", "macos", "ghostty"]
 categories = ["command-line-interface", "gui"]
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "b5c4fa685ec3d187db2be10b35833614784ee9b0" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
 portable-pty = "0.9"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
@@ -42,9 +42,11 @@ opt-level = 3
 lto = "thin"
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "b5c4fa685ec3d187db2be10b35833614784ee9b0" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "b5c4fa685ec3d187db2be10b35833614784ee9b0" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "b5c4fa685ec3d187db2be10b35833614784ee9b0" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "b5c4fa685ec3d187db2be10b35833614784ee9b0" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "b5c4fa685ec3d187db2be10b35833614784ee9b0" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "b5c4fa685ec3d187db2be10b35833614784ee9b0" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }

@@ -24,6 +24,9 @@ All notable changes to Sash are recorded here. The format follows
 
 - Build libghostty-vt 1.0.2 from the pinned stable source with Zig, replacing
   the nightly prebuilt binary.
+- Update Rune to the 2026-11-29 dev revision (`79a187d`), adding public
+  display queries, Windows window options, a cross-platform tray, and the
+  latest Wayland and text fixes.
 
 ## [0.1.0] - 2026-11-26
 
