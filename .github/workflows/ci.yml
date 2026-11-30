@@ -53,7 +53,9 @@ jobs:
 
   linux:
     name: Linux (X11/XWayland) fmt, clippy, test
-    runs-on: ubuntu-latest
+    # Zig 0.17.1's build runner faults while evaluating libghostty's build.zig on
+    # the 24.04 image; the 22.04 image builds it cleanly.
+    runs-on: ubuntu-22.04
     env:
       # Linking libghostty-vt and Rune together is memory-hungry; GitHub's
       # standard runner is happier with less parallel codegen and no test DWARF.
@@ -137,7 +139,13 @@ jobs:
           key: libghostty-1.0.2-zig-0.17.1-${{ runner.os }}
 
       - name: Build libghostty-vt
-        run: bash scripts/fetch-libghostty.sh
+        # Zig 0.17.1's build runner occasionally faults on this image; one clean
+        # retry is cheaper than a red build for a toolchain crash.
+        run: |
+          bash scripts/fetch-libghostty.sh || {
+            rm -rf vendor/ghostty-vt/1.0.2
+            bash scripts/fetch-libghostty.sh
+          }
 
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
