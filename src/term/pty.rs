@@ -31,9 +31,20 @@ impl Pty {
         cell_h: u32,
         waker: Waker,
     ) -> Result<Self> {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+        #[cfg(windows)]
+        let (shell, login) = (
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()),
+            false,
+        );
+        #[cfg(not(windows))]
+        let (shell, login) = (
+            std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string()),
+            true,
+        );
         let mut command = CommandBuilder::new(&shell);
-        command.arg("-l");
+        if login {
+            command.arg("-l");
+        }
         Self::spawn(command, cols, rows, cell_w, cell_h, shell, waker)
     }
 
@@ -134,10 +145,18 @@ impl Pty {
 
     /// The foreground process group of the pty, which is the shell itself at a
     /// prompt and a child (vim, ssh, a running job) while it works.
+    #[cfg(unix)]
     pub fn foreground_pgid(&self) -> Option<u32> {
         let fd = self.master.as_raw_fd()?;
         let pgid = unsafe { libc::tcgetpgrp(fd) };
         (pgid > 0).then_some(pgid as u32)
+    }
+
+    /// ConPTY does not expose a foreground process group; the Windows pass reads
+    /// OSC 133 markers and the child's process tree instead.
+    #[cfg(not(unix))]
+    pub fn foreground_pgid(&self) -> Option<u32> {
+        None
     }
 
     /// Whether something other than the shell owns the terminal right now.

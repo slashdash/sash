@@ -27,6 +27,10 @@ esac
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
 build="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
 sha="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+# A local build with uncommitted changes must not claim the commit's identity.
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+    sha="$sha-dirty"
+fi
 export SASH_BUILD_SHA="$sha"
 
 "$root/scripts/fetch-libghostty.sh"

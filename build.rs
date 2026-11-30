@@ -19,8 +19,8 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 
 fn main() {
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if os != "macos" {
-        panic!("sash is macOS-only for now (target OS: {os})");
+    if !matches!(os.as_str(), "macos" | "linux" | "windows") {
+        panic!("sash supports macOS, Linux and Windows (target OS: {os})");
     }
 
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -33,16 +33,38 @@ fn main() {
         headers.display()
     );
 
-    println!(
-        "cargo:rustc-link-search=native={}",
-        lib.join("lib").display()
-    );
-    println!("cargo:rustc-link-lib=static=ghostty-vt");
-    println!(
-        "cargo:rerun-if-changed={}",
-        lib.join("lib/libghostty-vt.a").display()
-    );
+    // Ghostty installs a distinct Windows static library so it cannot collide
+    // with the DLL import library of the same name.
+    let lib_name = if os == "windows" {
+        "ghostty-vt-static.lib"
+    } else {
+        "libghostty-vt.a"
+    };
+    let lib_dir = lib.join("lib");
+    let lib_path = lib_dir.join(lib_name);
+    if lib_path.exists() {
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        if os == "windows" {
+            println!("cargo:rustc-link-lib=static=ghostty-vt-static");
+        } else {
+            println!("cargo:rustc-link-lib=static=ghostty-vt");
+        }
+        println!("cargo:rerun-if-changed={}", lib_path.display());
+    } else if std::env::var_os("SASH_SKIP_LIBGHOSTTY").is_some() {
+        // Cross-target cargo check on a machine that has only the host's
+        // libghostty build; a real build fetches the target's library first.
+        println!(
+            "cargo:warning=libghostty-vt missing for {os} at {}; link skipped",
+            lib_path.display()
+        );
+    } else {
+        panic!(
+            "libghostty-vt static library missing at {}; run scripts/fetch-libghostty.sh",
+            lib_path.display()
+        );
+    }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=SASH_SKIP_LIBGHOSTTY");
 
     // Build identity for the Settings footer, the menu-bar menu and bug reports.
     // Scripts pass SASH_BUILD_SHA so a packaged build names its exact revision.

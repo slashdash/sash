@@ -945,8 +945,47 @@ impl Vt {
             }
             let full =
                 force_full || self.need_full || dirty == ffi::GHOSTTY_RENDER_STATE_DIRTY_FULL;
+
+            // Cursor moves (CUB/CUF, hide/show, style changes) do not dirty a row, so
+            // read the cursor before the early return: the draw code still needs its
+            // new position and a cursor-only frame still needs a repaint.
+            let previous = (
+                self.grid.cursor,
+                self.grid.cursor_visible,
+                self.grid.cursor_style,
+            );
+            let mut cursor = ffi::GhosttyRenderStateCursor {
+                size: std::mem::size_of::<ffi::GhosttyRenderStateCursor>(),
+                ..Default::default()
+            };
+            if ffi::ghostty_render_state_get(
+                self.render,
+                ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                &mut cursor as *mut _ as *mut c_void,
+            ) == ffi::GHOSTTY_SUCCESS
+            {
+                self.grid.cursor_visible = cursor.visible && cursor.viewport_has_value;
+                self.grid.cursor = if cursor.viewport_has_value {
+                    Some((cursor.viewport_x, cursor.viewport_y))
+                } else {
+                    None
+                };
+                self.grid.cursor_style = Some(match cursor.visual_style {
+                    ffi::GHOSTTY_CURSOR_STYLE_BAR => CursorStyle::Bar,
+                    ffi::GHOSTTY_CURSOR_STYLE_BLOCK => CursorStyle::Block,
+                    ffi::GHOSTTY_CURSOR_STYLE_UNDERLINE => CursorStyle::Underline,
+                    ffi::GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => CursorStyle::Hollow,
+                    _ => CursorStyle::Block,
+                });
+            }
+            let cursor_changed = previous
+                != (
+                    self.grid.cursor,
+                    self.grid.cursor_visible,
+                    self.grid.cursor_style,
+                );
             if dirty == ffi::GHOSTTY_RENDER_STATE_DIRTY_FALSE && !full {
-                return false;
+                return cursor_changed;
             }
             self.need_full = false;
             let expected = self.grid.cols as usize * self.grid.rows as usize;
@@ -1007,31 +1046,6 @@ impl Vt {
                         self.read_row_cells(y, cols, default_fg, default_bg);
                     }
                 }
-            }
-
-            let mut cursor = ffi::GhosttyRenderStateCursor {
-                size: std::mem::size_of::<ffi::GhosttyRenderStateCursor>(),
-                ..Default::default()
-            };
-            if ffi::ghostty_render_state_get(
-                self.render,
-                ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR,
-                &mut cursor as *mut _ as *mut c_void,
-            ) == ffi::GHOSTTY_SUCCESS
-            {
-                self.grid.cursor_visible = cursor.visible && cursor.viewport_has_value;
-                self.grid.cursor = if cursor.viewport_has_value {
-                    Some((cursor.viewport_x, cursor.viewport_y))
-                } else {
-                    None
-                };
-                self.grid.cursor_style = Some(match cursor.visual_style {
-                    ffi::GHOSTTY_CURSOR_STYLE_BAR => CursorStyle::Bar,
-                    ffi::GHOSTTY_CURSOR_STYLE_BLOCK => CursorStyle::Block,
-                    ffi::GHOSTTY_CURSOR_STYLE_UNDERLINE => CursorStyle::Underline,
-                    ffi::GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => CursorStyle::Hollow,
-                    _ => CursorStyle::Block,
-                });
             }
 
             let _ = ffi::ghostty_render_state_clean(self.render);
@@ -1287,7 +1301,7 @@ impl Vt {
         self.refresh(true);
     }
 
-    pub fn encode_key(&mut self, ev: &rune::KeyEvent) -> Vec<u8> {
+    pub fn encode_key(&mut self, ev: &rune::KeyEvent, base: Option<char>) -> Vec<u8> {
         unsafe {
             let _ = ffi::ghostty_key_encoder_set_from_terminal(self.key_encoder, self.term);
             let one: u8 = 1;
@@ -1297,7 +1311,7 @@ impl Vt {
                 &one as *const _ as *const c_void,
             );
         }
-        keys::encode(self, ev)
+        keys::encode(self, ev, base)
     }
 
     /// The encoder, its event, and the buffer the event's text points into.
@@ -1417,7 +1431,7 @@ fn default_palette() -> [Rgb; 256] {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::AtomicI64;
 
     use super::*;
 
@@ -1480,7 +1494,8 @@ mod tests {
         assert_eq!(unsafe { clipboard_text(&image) }, None);
     }
 
-    static REPLY_RESULT: AtomicU32 = AtomicU32::new(u32::MAX);
+    // Bindgen maps the C enum to u32 on Apple platforms and i32 on Windows.
+    static REPLY_RESULT: AtomicI64 = AtomicI64::new(i64::MAX);
 
     unsafe extern "C" fn record_reply(
         _write: *const ffi::GhosttyClipboardWrite,
@@ -1489,15 +1504,15 @@ mod tests {
         if reply.is_null() {
             return;
         }
-        REPLY_RESULT.store(unsafe { (*reply).result }, Ordering::SeqCst);
+        REPLY_RESULT.store(unsafe { (*reply).result } as i64, Ordering::SeqCst);
     }
 
     /// Drive the callback and return the result it handed back to libghostty. Only
     /// for requests that are refused before the real clipboard is opened.
     fn clipboard_reply(write: ffi::GhosttyClipboardWrite) -> ffi::GhosttyClipboardWriteResult {
-        REPLY_RESULT.store(u32::MAX, Ordering::SeqCst);
+        REPLY_RESULT.store(i64::MAX, Ordering::SeqCst);
         unsafe { on_clipboard_write(std::ptr::null_mut(), std::ptr::null_mut(), &write) };
-        REPLY_RESULT.load(Ordering::SeqCst)
+        REPLY_RESULT.load(Ordering::SeqCst) as ffi::GhosttyClipboardWriteResult
     }
 
     #[test]
@@ -1597,5 +1612,21 @@ mod tests {
         assert_eq!(percent_of(0), Some(0));
         assert_eq!(percent_of(100), Some(100));
         assert_eq!(percent_of(101), None);
+    }
+
+    #[test]
+    fn cursor_only_moves_report_a_change() {
+        let mut vt = Vt::new(20, 5, 8, 16);
+        vt.write(b"abc");
+        assert!(vt.refresh(false), "the first refresh builds the grid");
+        assert_eq!(vt.grid().cursor, Some((3, 0)));
+
+        // CUB moves the cursor without touching a cell, so no row is dirty.
+        vt.write(b"\x1b[2D");
+        assert!(
+            vt.refresh(false),
+            "a cursor-only move still needs a repaint"
+        );
+        assert_eq!(vt.grid().cursor, Some((1, 0)));
     }
 }

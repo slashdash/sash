@@ -23,10 +23,10 @@ libghostty is extended, not duplicated here.
 | `src/split.rs` | pane split tree: insert, remove, focus order, draggable ratios, serialisable layouts and rectangle layout; no terminal state |
 | `src/textops.rs` | link detection, shell quoting, bracketed-paste shaping, wheel-pixel to row accumulation |
 | `src/app.rs` | `Sash` state, tabs and panes, selection, find, palette, rename/menu, confirm and paste UI, effects, session save/restore, display placement, slide animation clock, the Rune view (tab bar + pane grids + tabbed settings page) |
-| `src/tray.rs` | `NSStatusItem` through `tray-icon`, with a generated ghost template glyph; left-click can toggle the panel and right-click opens the menu |
+| `src/tray.rs` | `tray-icon` (NSStatusItem on macOS, the notification area on Windows, StatusNotifierItem on Linux), with a generated ghost glyph; left-click can toggle the panel and right-click opens the menu |
 | `src/integration.rs` | optional OSC 133 shell snippets and the guarded rc-file installer for zsh, bash and fish |
 | `src/ipc.rs` | `sash open/run/toggle/settings/new-tab` client and the token-guarded distributed-notification listener |
-| `src/macos.rs` | `NSScreen` geometry: menu-bar inset, panel height above the Dock, display size, backing scale, numbered display list, the screen under the pointer, display-change notifications, and physical-top placement and overlay level of the panel's `NSPanel` |
+| `src/platform/` | Shared `Screen`/`Display` geometry and per-desktop backends: AppKit menu-bar insets, panel level and physical-top placement on macOS; Rune monitor and work-area queries on Windows; X11/XWayland monitor queries on Linux. |
 | `src/lib.rs` | AppSpec wiring: panel options, global shortcut, poll loop, key routing |
 
 ## Rendering

@@ -20,6 +20,27 @@ All notable changes to Sash are recorded here. The format follows
 - Command-line client: `sash open`, `run`, `new-tab`, `toggle` and `settings`
   reach the running instance through a token-guarded distributed notification.
 
+### Fixed
+
+- Shift+Backslash types a pipe again: the key encoder now reports the Shift the
+  layout's text already applied, so fish and other Kitty-protocol readers get
+  `|` instead of a CSI-u sequence they drop.
+- The cursor repaints after cursor-only moves (Left/Right at a prompt, hide,
+  show and style changes), and the visual bell clears when it stops ringing.
+- New tabs open in the active tab's directory, or the home directory when there
+  is none, instead of `/`; a pane gets a real rect when the panel reopens after
+  the last tab closes, and focusing another pane while zoomed no longer leaves a
+  zero-size pane.
+- Paste and close/quit confirmations block clicks behind them, and unhandled Cmd
+  chords no longer reach the pty.
+- The font-size control can represent the configured size (6–72 pt), and the
+  pane background follows the terminal's default background (OSC 11, reverse
+  video).
+- A config file that cannot be read is no longer overwritten with defaults, and
+  opacity is clamped to the settings range.
+- The bash integration reports command end and exit status once per command and
+  no longer counts a blank Enter as a command.
+
 ### Changed
 
 - Build libghostty-vt 1.0.2 from the pinned stable source with Zig, replacing
@@ -27,6 +48,9 @@ All notable changes to Sash are recorded here. The format follows
 - Update Rune to the 2026-11-29 dev revision (`79a187d`), adding public
   display queries, Windows window options, a cross-platform tray, and the
   latest Wayland and text fixes.
+- Add the platform seam and build plumbing for Linux (X11/XWayland) and
+  Windows; macOS remains the supported target while the desktop integration
+  is finished.
 
 ## [0.1.0] - 2026-11-26
 

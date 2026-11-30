@@ -45,11 +45,103 @@ jobs:
           key: libghostty-1.0.2-zig-0.17.1-${{ runner.os }}
 
       - name: Build libghostty-vt
-        run: scripts/fetch-libghostty.sh
+        run: bash scripts/fetch-libghostty.sh
 
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  linux:
+    name: Linux (X11/XWayland) fmt, clippy, test
+    runs-on: ubuntu-latest
+    env:
+      # Linking libghostty-vt and Rune together is memory-hungry; GitHub's
+      # standard runner is happier with less parallel codegen and no test DWARF.
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config libclang-dev clang \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Cache libghostty-vt
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/ghostty-vt
+            ~/.cache/zig
+          key: libghostty-1.0.2-zig-0.17.1-${{ runner.os }}
+
+      - name: Build libghostty-vt
+        run: bash scripts/fetch-libghostty.sh
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  windows:
+    name: Windows build check
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install libclang
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+            choco install llvm --no-progress -y
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Cache libghostty-vt
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/ghostty-vt
+            ~/.cache/zig
+          key: libghostty-1.0.2-zig-0.17.1-${{ runner.os }}
+
+      - name: Build libghostty-vt
+        run: bash scripts/fetch-libghostty.sh
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo check --all-targets
 
   compliance:
     name: licences, notices, secrets

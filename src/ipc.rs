@@ -9,7 +9,6 @@
 //! process cannot inject commands into the terminal even though it can post
 //! notifications.
 
-use std::io::Read;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +41,7 @@ struct Outgoing<'a> {
     command: &'a ExternalCommand,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Deserialize)]
 struct Incoming {
     token: String,
@@ -201,9 +201,7 @@ fn read_token() -> Option<String> {
 
 fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .map_err(|e| format!("could not read /dev/urandom: {e}"))?;
+    getrandom::fill(&mut bytes).map_err(|e| format!("could not read random bytes: {e}"))?;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         out.push_str(&format!("{byte:02x}"));

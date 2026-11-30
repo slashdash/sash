@@ -6,7 +6,7 @@
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-/// Forward menu activations into app state. The handler runs on AppKit's
+/// Forward menu activations into app state. The handler runs on the tray's
 /// thread, and a hidden panel has no frame clock, so it must not wait for the
 /// next poll: Rune's update applies the action on the UI thread and wakes the
 /// loop even while the window is hidden.

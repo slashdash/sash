@@ -104,7 +104,7 @@ fn keys_encode_to_pty_bytes() {
         key: Key::Text("a".into()),
         mods: Mods::default(),
     };
-    assert_eq!(vt.encode_key(&e), b"a");
+    assert_eq!(vt.encode_key(&e, None), b"a");
 
     let e = KeyEvent {
         key: Key::Text("c".into()),
@@ -113,25 +113,25 @@ fn keys_encode_to_pty_bytes() {
             ..Default::default()
         },
     };
-    assert_eq!(vt.encode_key(&e), b"\x03");
+    assert_eq!(vt.encode_key(&e, None), b"\x03");
 
     let e = KeyEvent {
         key: Key::Enter,
         mods: Mods::default(),
     };
-    assert_eq!(vt.encode_key(&e), b"\r");
+    assert_eq!(vt.encode_key(&e, None), b"\r");
 
     let e = KeyEvent {
         key: Key::Up,
         mods: Mods::default(),
     };
-    assert_eq!(vt.encode_key(&e), b"\x1b[A");
+    assert_eq!(vt.encode_key(&e, None), b"\x1b[A");
 
     let e = KeyEvent {
         key: Key::Tab,
         mods: Mods::default(),
     };
-    assert_eq!(vt.encode_key(&e), b"\t");
+    assert_eq!(vt.encode_key(&e, None), b"\t");
 }
 
 #[test]
@@ -156,18 +156,21 @@ fn key_encoding_reuses_the_event_text_buffer() {
         key: Key::Text(s.into()),
         mods: Mods::default(),
     };
-    assert_eq!(vt.encode_key(&typed("a")), b"a");
+    assert_eq!(vt.encode_key(&typed("a"), None), b"a");
     // A non-text key clears the buffer the event points into.
     assert_eq!(
-        vt.encode_key(&KeyEvent {
-            key: Key::Enter,
-            mods: Mods::default()
-        }),
+        vt.encode_key(
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default()
+            },
+            None
+        ),
         b"\r"
     );
-    assert_eq!(vt.encode_key(&typed("b")), b"b");
+    assert_eq!(vt.encode_key(&typed("b"), None), b"b");
     // A multi-byte character must survive the reused buffer intact.
-    assert_eq!(vt.encode_key(&typed("é")), "é".as_bytes());
+    assert_eq!(vt.encode_key(&typed("é"), None), "é".as_bytes());
 }
 
 #[test]

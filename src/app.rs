@@ -20,7 +20,7 @@ use crate::ffi;
 use crate::config::{
     Config, MenuBarClick, PanelPlacement, Session, SessionPane, SessionTab, TabHighlight,
 };
-use crate::macos::Screen;
+use crate::platform::Screen;
 use crate::selection::{CellPos, Kind, Selection, line_at, word_at};
 use crate::split::{Boundary, Dir, GAP, Rect, Tree};
 use crate::term::pty::{Pty, Waker};
@@ -85,6 +85,14 @@ pub struct Pane {
     pub rect: Rect,
 }
 
+/// The user's home directory, for a tab that has no directory to inherit.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+}
+
 impl Pane {
     pub fn new(
         cfg: &Config,
@@ -98,6 +106,13 @@ impl Pane {
         let cell_h = (metrics.ch * screen.scale as f32).round() as u32;
         let mut vt = Vt::new(metrics.cols, metrics.rows, cell_w, cell_h);
         vt.set_scrollback(cfg.scrollback_lines);
+        // A plain new tab inherits nothing and starts at home; an explicit
+        // directory is used only while it still exists.
+        let cwd = match cwd {
+            Some(dir) if dir.is_dir() => Some(dir),
+            Some(_) => None,
+            None => home_dir(),
+        };
         let fallback_title = cwd
             .as_deref()
             .and_then(path_title)
@@ -122,23 +137,46 @@ impl Pane {
 
         let mut builder = match sash_command() {
             Some(command) => {
-                let mut b = CommandBuilder::new("/bin/sh");
-                b.args(["-c", &command]);
+                #[cfg(windows)]
+                let b = {
+                    let mut b = CommandBuilder::new("cmd.exe");
+                    b.args(["/C", &command]);
+                    b
+                };
+                #[cfg(not(windows))]
+                let b = {
+                    let mut b = CommandBuilder::new("/bin/sh");
+                    b.args(["-c", &command]);
+                    b
+                };
                 b
             }
             None => {
-                let shell = cfg
-                    .shell
-                    .clone()
-                    .or_else(|| std::env::var("SHELL").ok())
-                    .unwrap_or_else(|| "/bin/zsh".into());
+                #[cfg(windows)]
+                let (shell, login) = (
+                    cfg.shell
+                        .clone()
+                        .or_else(|| std::env::var("COMSPEC").ok())
+                        .unwrap_or_else(|| "cmd.exe".into()),
+                    false,
+                );
+                #[cfg(not(windows))]
+                let (shell, login) = (
+                    cfg.shell
+                        .clone()
+                        .or_else(|| std::env::var("SHELL").ok())
+                        .unwrap_or_else(|| "/bin/zsh".into()),
+                    true,
+                );
                 let mut b = CommandBuilder::new(&shell);
-                b.arg("-l");
+                if login {
+                    b.arg("-l");
+                }
                 b
             }
         };
         builder.env("SASH", "1");
-        if let Some(dir) = cwd.filter(|dir| dir.is_dir()) {
+        if let Some(dir) = cwd {
             builder.cwd(dir);
         }
 
@@ -817,10 +855,15 @@ impl Sash {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        let was_zoomed = tab.zoomed;
         tab.focus = index;
         tab.zoomed = false;
         tab.unread = false;
         self.metrics = Some(tab.focused().metrics);
+        if was_zoomed {
+            // Clearing zoom gives the other panes their rectangles back.
+            self.relayout();
+        }
     }
 
     pub fn focus_next_pane(&mut self, forward: bool) {
@@ -1303,7 +1346,7 @@ impl Sash {
         // Do not use Rune's set_always_on_top here: it queues a normal/floating
         // level that would overwrite this synchronous change after the handler.
         // Its runtime setter changes only the level, not the panel's Spaces behavior.
-        crate::macos::set_panel_level(on);
+        crate::platform::set_panel_level(on);
     }
 
     pub fn set_focus_on_open(&mut self, on: bool) {
@@ -1399,7 +1442,7 @@ impl Sash {
     /// Cycle Follow pointer → Display 1 → Display 2 → … → Follow pointer. The
     /// panel moves immediately; a display that is gone falls back to the main one.
     pub fn cycle_display(&mut self, tx: &mut Tx) {
-        let count = crate::macos::displays().len();
+        let count = crate::platform::displays().len();
         let next = next_display(self.cfg.display, count);
         if self.cfg.display == next {
             return;
@@ -1748,7 +1791,7 @@ impl Sash {
             return false;
         }
         self.want_place = false;
-        let Some(screen) = crate::macos::preferred_screen(self.cfg.display) else {
+        let Some(screen) = crate::platform::preferred_screen(self.cfg.display) else {
             return false;
         };
         let changed = screen.width_px != self.screen.width_px
@@ -1798,7 +1841,7 @@ impl Sash {
     /// Place the window on the pointer's display, flush with its physical top edge.
     /// Rune handles mixed backing scales and display origins.
     fn place(&self) {
-        if crate::macos::place_panel(
+        if crate::platform::place_panel(
             self.screen.id,
             self.width as f64,
             self.height as f64,
@@ -1847,11 +1890,16 @@ impl Sash {
                 None,
             ));
             self.active = 0;
+            // A tab made after the last one closed starts with the placeholder
+            // rect; give it the panel's current geometry before it is shown.
+            if !self.init_metrics() {
+                self.relayout();
+            }
         }
         self.want_place = true;
         self.shown = true;
         // Window levels below 25 let AppKit paint the menu bar over the panel.
-        crate::macos::set_panel_level(self.cfg.always_on_top);
+        crate::platform::set_panel_level(self.cfg.always_on_top);
         // Asking for keys counts as holding them, even before the platform's focus
         // event lands: otherwise a hide-on-blur would never fire for this reveal.
         self.had_focus = self.cfg.focus_on_open;
@@ -1946,7 +1994,8 @@ impl Sash {
     }
 
     pub fn new_tab(&mut self) {
-        self.spawn_tab(None);
+        let cwd = self.active_tab().and_then(Tab::current_dir);
+        self.spawn_tab(cwd);
     }
 
     /// ⌘D: a tab in the active shell's live directory.
@@ -2600,7 +2649,7 @@ impl Sash {
         }
         if ring_audible && now - self.last_bell >= 0.12 {
             self.last_bell = now;
-            crate::macos::beep();
+            crate::platform::beep();
         }
         self.announce(announcements);
         changed
@@ -2748,6 +2797,11 @@ impl Sash {
             tab.vt.scroll(-rows);
         }
         self.selection = None;
+    }
+
+    /// Whether a key is an app chord, handled or not: Cmd never reaches the pty.
+    fn is_app_chord(ev: &KeyEvent) -> bool {
+        ev.mods.cmd || ev.mods.logo
     }
 
     /// Route one key: settings capture, app chords, then the terminal's encoder.
@@ -2951,10 +3005,15 @@ impl Sash {
             self.hide();
             return;
         }
+        // Every chord this function handles has returned by now; any other Cmd
+        // key still belongs to the app, not to the shell's encoder.
+        if Self::is_app_chord(ev) {
+            return;
+        }
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        let bytes = tab.vt.encode_key(ev);
+        let bytes = tab.vt.encode_key(ev, tx.key_base());
         if !bytes.is_empty() {
             if let Some(pty) = tab.pty.as_mut() {
                 pty.write(&bytes);
@@ -3178,47 +3237,126 @@ pub fn srgb(c: Rgb, a: f32) -> Color {
 }
 
 pub fn pretty_hotkey(chord: &str) -> String {
-    let mut out = String::new();
+    let mac = cfg!(target_os = "macos");
+    let windows = cfg!(target_os = "windows");
+    let mut parts = Vec::new();
     for part in chord.split('+') {
         let name = part.trim().to_ascii_lowercase();
         let label = match name.as_str() {
-            "cmd" | "command" | "super" | "meta" => "⌘".to_string(),
-            "shift" => "⇧".to_string(),
-            "ctrl" | "control" => "⌃".to_string(),
-            "alt" | "option" | "opt" => "⌥".to_string(),
-            "space" | "spacebar" => "Space".to_string(),
-            "backquote" | "`" => "`".to_string(),
-            "tab" => "⇥".to_string(),
-            "enter" | "return" => "↩".to_string(),
-            "escape" | "esc" => "Esc".to_string(),
-            "backspace" => "⌫".to_string(),
-            "delete" | "del" => "⌦".to_string(),
-            "left" => "←".to_string(),
-            "right" => "→".to_string(),
-            "up" => "↑".to_string(),
-            "down" => "↓".to_string(),
-            "slash" => "/".to_string(),
-            "backslash" => "\\".to_string(),
-            "comma" => ",".to_string(),
-            "period" => ".".to_string(),
-            "semicolon" => ";".to_string(),
-            "quote" => "'".to_string(),
-            "minus" => "-".to_string(),
-            "equal" => "=".to_string(),
-            "bracketleft" => "[".to_string(),
-            "bracketright" => "]".to_string(),
-            "pageup" => "Page Up".to_string(),
-            "pagedown" => "Page Down".to_string(),
-            other => match other.strip_prefix('f') {
-                Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
-                    format!("F{n}")
+            "cmd" | "command" | "super" | "meta" | "win" | "logo" => {
+                if mac {
+                    "⌘"
+                } else if windows {
+                    "Win"
+                } else {
+                    "Super"
                 }
-                _ => other.to_string(),
-            },
+            }
+            "shift" => {
+                if mac {
+                    "⇧"
+                } else {
+                    "Shift"
+                }
+            }
+            "ctrl" | "control" => {
+                if mac {
+                    "⌃"
+                } else {
+                    "Ctrl"
+                }
+            }
+            "alt" | "option" | "opt" => {
+                if mac {
+                    "⌥"
+                } else {
+                    "Alt"
+                }
+            }
+            "space" | "spacebar" => "Space",
+            "backquote" | "`" => "`",
+            "tab" => {
+                if mac {
+                    "⇥"
+                } else {
+                    "Tab"
+                }
+            }
+            "enter" | "return" => {
+                if mac {
+                    "↩"
+                } else {
+                    "Enter"
+                }
+            }
+            "escape" | "esc" => "Esc",
+            "backspace" => {
+                if mac {
+                    "⌫"
+                } else {
+                    "Backspace"
+                }
+            }
+            "delete" | "del" => {
+                if mac {
+                    "⌦"
+                } else {
+                    "Delete"
+                }
+            }
+            "left" => {
+                if mac {
+                    "←"
+                } else {
+                    "Left"
+                }
+            }
+            "right" => {
+                if mac {
+                    "→"
+                } else {
+                    "Right"
+                }
+            }
+            "up" => {
+                if mac {
+                    "↑"
+                } else {
+                    "Up"
+                }
+            }
+            "down" => {
+                if mac {
+                    "↓"
+                } else {
+                    "Down"
+                }
+            }
+            "slash" => "/",
+            "backslash" => "\\",
+            "comma" => ",",
+            "period" => ".",
+            "semicolon" => ";",
+            "quote" => "'",
+            "minus" => "-",
+            "equal" => "=",
+            "bracketleft" => "[",
+            "bracketright" => "]",
+            "pageup" => "Page Up",
+            "pagedown" => "Page Down",
+            other => {
+                parts.push(match other.strip_prefix('f') {
+                    Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
+                        format!("F{n}")
+                    }
+                    _ => other.to_string(),
+                });
+                continue;
+            }
         };
-        out.push_str(&label);
+        parts.push(label.to_string());
     }
-    out
+    parts.join(if mac { "" } else { "+" })
 }
 
 // ---------------------------------------------------------------- view
@@ -3258,7 +3396,12 @@ pub fn view(s: &Sash, _cx: &mut Cx<Sash>) -> El {
         card = card.child(tab_menu_backdrop());
         card = card.child(tab_menu_card(s, menu));
     }
+    if s.pending_paste.is_some() {
+        card = card.child(modal_backdrop("paste-backdrop"));
+        card = card.child(paste_overlay(s));
+    }
     if s.pending_quit || s.pending_close.is_some() {
+        card = card.child(modal_backdrop("confirm-backdrop"));
         card = card.child(confirm_overlay(s));
     }
     if s.welcome {
@@ -3668,7 +3811,7 @@ fn settings_page(s: &Sash) -> El {
                 "font",
                 "Font size",
                 s.cfg.font_size,
-                (10.0, 20.0, 0.5),
+                (6.0, 72.0, 0.5),
                 format_points,
                 |s: &mut Sash, value, _tx| s.set_font_size(value),
             ),
@@ -4084,7 +4227,7 @@ fn toggle_switch(on: bool) -> El {
 
 fn display_control(s: &Sash) -> El {
     let t = s.theme();
-    let displays = crate::macos::displays();
+    let displays = crate::platform::displays();
     let label = match s.cfg.display {
         None => "Follow pointer".to_string(),
         Some(n) => displays
@@ -4803,6 +4946,18 @@ fn palette_backdrop() -> El {
         .on_press(|s: &mut Sash| s.close_palette())
 }
 
+/// A clear full-panel layer that swallows presses behind a confirmation, so
+/// they cannot reach the tabs or terminal underneath.
+fn modal_backdrop(key: &'static str) -> El {
+    el().key(key)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(Color::BLACK.alpha(0.01))
+        .on_press(|_: &mut Sash| {})
+        .on_secondary_press(|_: &mut Sash, _p, _tx| {})
+}
+
 fn palette_card(s: &Sash) -> El {
     let t = s.theme();
     let items = s.palette_items();
@@ -5216,9 +5371,6 @@ fn terminal(s: &Sash) -> El {
             root = root.child(split_divider(boundary, index));
         }
     }
-    if s.pending_paste.is_some() {
-        root = root.child(paste_overlay(s));
-    }
     root
 }
 
@@ -5293,12 +5445,24 @@ fn pane_terminal(s: &Sash, pane: &Pane, index: usize, focused: bool, split: bool
     } else {
         Color::TRANSPARENT
     };
-    let outer = el()
+    let grid = pane.vt.grid();
+    // A snapshot without colours loaded still has a black placeholder; the
+    // card behind supplies DEFAULT_BG until the first refresh fills the grid.
+    let bg = if grid.palette.is_empty() {
+        DEFAULT_BG
+    } else {
+        grid.default_bg
+    };
+    let mut outer = el()
         .key(format!("term-pane-{index}"))
         .absolute(rect.x, rect.y)
         .w(rect.w)
         .h(rect.h)
-        .border(1.0, border)
+        .border(1.0, border);
+    if bg != DEFAULT_BG {
+        outer = outer.fill(srgb(bg, s.cfg.opacity));
+    }
+    let outer = outer
         .on_wheel(move |s: &mut Sash, ev, _tx| {
             if s.pending_paste.is_some() {
                 return false;
@@ -5450,8 +5614,6 @@ fn pane_terminal(s: &Sash, pane: &Pane, index: usize, focused: bool, split: bool
         .absolute(0.0, 0.0)
         .w(rect.w)
         .h(rect.h);
-
-    let grid = pane.vt.grid();
 
     // Backgrounds first, grouped into horizontal runs.
     for y in 0..grid.rows {
@@ -5804,6 +5966,32 @@ mod tests {
     }
 
     #[test]
+    fn command_chords_never_reach_the_pty() {
+        let cmd = Mods {
+            cmd: true,
+            ..Default::default()
+        };
+        let logo = Mods {
+            logo: true,
+            ..Default::default()
+        };
+        for (key, mods) in [(Key::Left, cmd), (Key::Delete, logo)] {
+            assert!(Sash::is_app_chord(&KeyEvent { key, mods }));
+        }
+        assert!(!Sash::is_app_chord(&KeyEvent {
+            key: Key::Left,
+            mods: Mods::default(),
+        }));
+        assert!(!Sash::is_app_chord(&KeyEvent {
+            key: Key::Left,
+            mods: Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+        }));
+    }
+
+    #[test]
     fn the_display_cycle_wraps_through_follow_pointer() {
         assert_eq!(next_display(None, 2), Some(1));
         assert_eq!(next_display(Some(1), 2), Some(2));
@@ -5853,6 +6041,11 @@ mod tests {
 
     #[test]
     fn a_captured_chord_round_trips_through_the_config() {
+        let (space, slash, f12) = if cfg!(target_os = "macos") {
+            ("⇧⌘Space", "⌘/", "⌥F12")
+        } else {
+            ("Ctrl+Shift+Space", "Ctrl+/", "Alt+F12")
+        };
         let cases = [
             (
                 PhysicalKeyCode::Space,
@@ -5861,7 +6054,7 @@ mod tests {
                     shift: true,
                     ..Default::default()
                 },
-                "⇧⌘Space",
+                space,
             ),
             (
                 PhysicalKeyCode::Slash,
@@ -5869,7 +6062,7 @@ mod tests {
                     cmd: true,
                     ..Default::default()
                 },
-                "⌘/",
+                slash,
             ),
             (
                 PhysicalKeyCode::F12,
@@ -5877,7 +6070,7 @@ mod tests {
                     alt: true,
                     ..Default::default()
                 },
-                "⌥F12",
+                f12,
             ),
         ];
         for (code, mods, pretty) in cases {

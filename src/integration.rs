@@ -240,26 +240,37 @@ const BASH_SCRIPT: &str = r#"# sash shell integration (bash).
 if [ -z "${__SASH_SHELL_INTEGRATION-}" ]; then
   __SASH_SHELL_INTEGRATION=1
   __sash_prompt=
+  __sash_ran=
   __sash_precmd() {
     local ret=$?
-    if [ -n "$__sash_prompt" ]; then
+    __sash_prompt=
+    if [ -n "$__sash_ran" ]; then
+      __sash_ran=
       printf '\033]133;D;%s\007' "$ret"
     fi
-    __sash_prompt=1
     printf '\033]133;A\007'
   }
   __sash_preexec() {
+    case "$BASH_COMMAND" in
+      __sash_precmd|__sash_arm) return ;;
+    esac
     if [ -n "$__sash_prompt" ]; then
       __sash_prompt=
+      __sash_ran=1
       printf '\033]133;C\007'
     fi
   }
+  # Run last in PROMPT_COMMAND so the DEBUG trap ignores the user's prompt
+  # commands; precmd disarms, so a blank line never looks like a command.
+  __sash_arm() {
+    __sash_prompt=1
+  }
   if [ "$(declare -p PROMPT_COMMAND 2>/dev/null | cut -c1-11)" = "declare -a " ]; then
-    PROMPT_COMMAND=(__sash_precmd "${PROMPT_COMMAND[@]}")
+    PROMPT_COMMAND=(__sash_precmd "${PROMPT_COMMAND[@]}" __sash_arm)
   elif [ -n "$PROMPT_COMMAND" ]; then
-    PROMPT_COMMAND="__sash_precmd; $PROMPT_COMMAND"
+    PROMPT_COMMAND="__sash_precmd; $PROMPT_COMMAND; __sash_arm"
   else
-    PROMPT_COMMAND="__sash_precmd"
+    PROMPT_COMMAND="__sash_precmd; __sash_arm"
   fi
   PS1="${PS1}\[\033]133;B\007\]"
   trap '__sash_preexec' DEBUG
@@ -360,5 +371,82 @@ mod tests {
             assert!(status.success(), "{} rejected its script", shell.name());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bash_reports_one_finished_marker_per_command_and_skips_blank_lines() {
+        if std::process::Command::new("bash")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("sash-integration-bash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("integration.bash");
+        std::fs::write(&script, BASH_SCRIPT).unwrap();
+        // A user PROMPT_COMMAND runs between __sash_precmd and __sash_arm;
+        // redrawing the prompt must not look like running a command.
+        let rc = dir.join("rc.bash");
+        std::fs::write(
+            &rc,
+            format!(
+                "PS1='> '\nPROMPT_COMMAND=':'\n. {}\n",
+                quote(&script, Shell::Bash)
+            ),
+        )
+        .unwrap();
+
+        let mut child = std::process::Command::new("bash")
+            .args(["--noprofile", "--rcfile"])
+            .arg(&rc)
+            .arg("-i")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("bash runs");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin is piped")
+                .write_all(b"true\n\nfalse\n\n")
+                .unwrap();
+        }
+        let output = child.wait_with_output().expect("bash exits");
+        // A blank Enter redraws the prompt but runs no command, so it adds no
+        // 133;C and no 133;D; every real command adds exactly one of each.
+        assert_eq!(
+            osc133_markers(&output.stdout),
+            ["A", "C", "D;0", "A", "A", "C", "D;1", "A", "A"],
+            "stdout was {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The OSC 133 markers in order. `B` rides on `PS1`, which bash may write
+    /// to stderr with redirected input, so it is left out of the sequence.
+    fn osc133_markers(stdout: &[u8]) -> Vec<String> {
+        const PREFIX: &str = "\x1b]133;";
+        let text = String::from_utf8_lossy(stdout);
+        let mut markers = Vec::new();
+        let mut rest: &str = &text;
+        while let Some(start) = rest.find(PREFIX) {
+            rest = &rest[start + PREFIX.len()..];
+            let Some(end) = rest.find('\x07') else {
+                break;
+            };
+            let marker = &rest[..end];
+            if marker != "B" {
+                markers.push(marker.to_string());
+            }
+            rest = &rest[end + 1..];
+        }
+        markers
     }
 }

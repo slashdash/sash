@@ -247,7 +247,7 @@ edits it live; the file is read at launch. The full default:
 | `tab_highlight` | `"whole_tab"` | `dot`, `underline`, `whole_tab` or `text` |
 | `font_family` | `null` | System monospaced font, or a name / CSS-style fallback list |
 | `font_size` | `13.0` | Terminal font size in points |
-| `opacity` | `0.96` | Background opacity, 0.0–1.0 |
+| `opacity` | `0.96` | Background opacity, 0.55–1.0 |
 | `animation_ms` | `140` | Slide animation length |
 | `bell` | `"visual"` | `off`, `visual`, `audible` or `both` |
 | `shell` | `null` | Shell to run; `null` uses `$SHELL` |
@@ -332,7 +332,8 @@ are recorded in [`docs/adr/`](docs/adr/).
 
 ## Limitations
 
-- macOS only; the panel geometry and tray are AppKit-specific.
+- macOS is the supported platform. Linux (X11/XWayland) and Windows build
+  plumbing is in place, but the desktop integration is still in progress.
 - Shell integration is opt-in. Settings → Terminal → Shell integration installs
   OSC 133 hooks for zsh, bash or fish; without them, prompt jumps and
   command-finished notices stay off.

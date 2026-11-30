@@ -18,7 +18,7 @@ archive_name="ghostty-$commit.tar.gz"
 url="https://github.com/ghostty-org/ghostty/archive/$commit.tar.gz"
 out="$dest/$version"
 
-if [ -f "$out/lib/libghostty-vt.a" ]; then
+if [ -f "$out/lib/libghostty-vt.a" ] || [ -f "$out/lib/ghostty-vt-static.lib" ]; then
     echo "libghostty-vt $version ready at $out"
     exit 0
 fi
@@ -40,8 +40,14 @@ fi
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | cut -d' ' -f1
-    else
+    elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$1" | cut -d' ' -f1
+    elif command -v certutil >/dev/null 2>&1; then
+        # Git Bash on Windows may have neither coreutils digest tool.
+        certutil -hashfile "$1" SHA256 | sed -n '2p' | tr -d ' \r'
+    else
+        echo "a SHA-256 tool is required (sha256sum, shasum or certutil)" >&2
+        exit 1
     fi
 }
 
@@ -61,7 +67,13 @@ trap 'rm -rf "$src"' EXIT
 tar -xzf "$archive" -C "$src" --strip-components=1
 echo "building libghostty-vt $version with Zig $zig_version"
 (cd "$src" && "$zig" build -Demit-lib-vt -Doptimize=ReleaseFast --prefix "$out")
+# lib-vt builds do not install the C headers on every target; keep them beside
+# the library so build.rs always has them.
+mkdir -p "$out/include"
+cp -R "$src/include/ghostty" "$out/include/"
 # The prefix also installs shared libraries, and the linker prefers those over
-# the archive. Sash links statically, so drop them.
-rm -f "$out"/lib/libghostty-vt*.dylib "$out"/lib/libghostty-vt*.so
+# the archive. Sash links statically, so drop them (and the Windows DLL import
+# library, keeping Ghostty's `ghostty-vt-static.lib`).
+rm -f "$out"/lib/libghostty-vt*.dylib "$out"/lib/libghostty-vt*.so \
+    "$out"/lib/ghostty-vt.dll "$out"/lib/ghostty-vt.lib
 echo "libghostty-vt $version ready at $out"

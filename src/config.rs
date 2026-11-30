@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Sash contributors
 // SPDX-License-Identifier: MIT
 
-//! User configuration, loaded from `~/.config/sash/config.json`.
+//! User configuration, loaded from `~/.config/sash/config.json` on Unix and
+//! `%APPDATA%\sash\config.json` on Windows.
 
 use std::path::{Path, PathBuf};
 
@@ -154,7 +155,7 @@ pub struct Config {
     pub font_family: Option<String>,
     /// Terminal font size in points.
     pub font_size: f32,
-    /// Background opacity, 0.0–1.0.
+    /// Background opacity, 0.55–1.0 (the range the settings screen offers).
     pub opacity: f32,
     /// Slide animation length in milliseconds.
     pub animation_ms: u64,
@@ -187,6 +188,10 @@ pub struct Config {
     /// The first-run card has been dismissed. Testers' bug reports quote the
     /// build, so the card only ever appears once.
     pub welcome_seen: bool,
+    /// Set when the file exists but could not be read, so a later save must not
+    /// replace it with defaults.
+    #[serde(skip)]
+    unreadable: bool,
 }
 
 impl Default for Config {
@@ -219,17 +224,20 @@ impl Default for Config {
             confirm_close: true,
             restore_session: true,
             welcome_seen: false,
+            unreadable: false,
         }
     }
 }
 
 impl Config {
     pub fn dir() -> PathBuf {
+        #[cfg(windows)]
+        let base = std::env::var_os("APPDATA").map(PathBuf::from);
+        #[cfg(not(windows))]
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("sash")
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        base.unwrap_or_else(|| PathBuf::from(".")).join("sash")
     }
 
     pub fn path() -> PathBuf {
@@ -237,8 +245,11 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let path = Self::path();
-        match std::fs::read_to_string(&path) {
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
             Ok(text) => match Self::parse(&text) {
                 Ok(config) => config,
                 Err(e) => {
@@ -246,10 +257,20 @@ impl Config {
                     Self::default()
                 }
             },
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let config = Self::default();
-                config.save();
+                config.save_to(path);
                 config
+            }
+            Err(e) => {
+                eprintln!(
+                    "sash: {}: {e}; using defaults and leaving the file untouched",
+                    path.display()
+                );
+                Self {
+                    unreadable: true,
+                    ..Self::default()
+                }
             }
         }
     }
@@ -267,6 +288,7 @@ impl Config {
         // Zero divides by zero in the provisional font metrics; huge values make the
         // terminal impossibly wide or the frame loop wake forever.
         config.font_size = config.font_size.clamp(6.0, 72.0);
+        config.opacity = clamp_opacity(config.opacity);
         config.animation_ms = config.animation_ms.clamp(0, 2_000);
         // Display numbers are 1-based; 0 behaves like "follow the pointer".
         config.display = config.display.filter(|display| *display > 0);
@@ -274,9 +296,30 @@ impl Config {
     }
 
     pub fn save(&self) {
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            write_atomic(&Self::path(), &(text + "\n"));
+        self.save_to(&Self::path());
+    }
+
+    fn save_to(&self, path: &Path) {
+        if self.unreadable {
+            eprintln!(
+                "sash: {}: could not be read; not overwriting it",
+                path.display()
+            );
+            return;
         }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            write_atomic(path, &(text + "\n"));
+        }
+    }
+}
+
+/// Opacity below the settings screen's minimum makes the panel invisible with
+/// no way back from inside it; a non-finite value paints it black.
+fn clamp_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(0.55, 1.0)
+    } else {
+        Config::default().opacity
     }
 }
 
@@ -599,6 +642,19 @@ mod tests {
     }
 
     #[test]
+    fn opacity_is_clamped_to_the_settings_range() {
+        let parse = |opacity: &str| {
+            Config::parse(&format!(r#"{{"opacity":{opacity}}}"#))
+                .unwrap()
+                .opacity
+        };
+        assert_eq!(parse("0.0"), 0.55);
+        assert_eq!(parse("1.5"), 1.0);
+        assert_eq!(parse("-1.0"), 0.55);
+        assert_eq!(clamp_opacity(f32::NAN), Config::default().opacity);
+    }
+
+    #[test]
     fn numbers_in_range_are_left_alone() {
         let config = Config::parse(r#"{"font_size":13.0,"animation_ms":0}"#).unwrap();
         assert_eq!(config.font_size, 13.0);
@@ -715,6 +771,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
         assert!(!std::fs::symlink_metadata(&path).unwrap().is_symlink());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_config_is_never_overwritten_with_defaults() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("unreadable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let original = "{\"opacity\":0.7}\n";
+        std::fs::write(&path, original).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Root can read a 0o000 file, so there is no read error to test.
+        if std::fs::read_to_string(&path).is_ok() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let config = Config::load_from(&path);
+        assert_eq!(config.opacity, Config::default().opacity);
+        config.save_to(&path);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

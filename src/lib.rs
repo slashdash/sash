@@ -9,7 +9,7 @@ pub mod config;
 pub mod ffi;
 pub mod integration;
 pub mod ipc;
-pub mod macos;
+pub mod platform;
 pub mod selection;
 pub mod split;
 pub mod term;
@@ -17,6 +17,7 @@ pub mod textops;
 pub mod tray;
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune::{
     App, AppHandle, AppSpec, Cx, El, KeyEvent, MacWindowOptions, Tx, WindowHandle, WindowOptions,
@@ -24,7 +25,7 @@ use rune::{
 
 use app::Sash;
 use config::Config;
-use macos::Screen;
+use platform::Screen;
 
 /// Version identity, baked at build time for Settings and bug reports.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -47,6 +48,9 @@ static BOOT: OnceLock<Boot> = OnceLock::new();
 static HANDLE: OnceLock<AppHandle<Sash>> = OnceLock::new();
 /// The main window's native handle, kept for settings that change it while it runs.
 static WINDOW: OnceLock<WindowHandle> = OnceLock::new();
+/// Whether the visual bell was ringing on the last poll, so the frame that sees it
+/// expire still reports a change and clears the ringing tab fill.
+static BELL_RINGING: AtomicBool = AtomicBool::new(false);
 
 /// The live panel, if its native window has been created.
 pub fn window() -> Option<&'static WindowHandle> {
@@ -73,6 +77,15 @@ fn view(s: &Sash, cx: &mut Cx<Sash>) -> El {
     app::view(s, cx)
 }
 
+/// Report a change on the poll where the visual bell starts or stops.
+///
+/// The bell fill is driven by the clock rather than terminal state, so without
+/// this the poll that sees the bell expire would return false and Rune would keep
+/// the last painted frame lit.
+fn bell_toggled(ringing: bool, last: &AtomicBool) -> bool {
+    last.swap(ringing, Ordering::Relaxed) != ringing
+}
+
 fn poll(s: &mut Sash, seconds: f64, tx: &mut Tx) -> bool {
     s.now = seconds;
     let mut changed = false;
@@ -83,17 +96,13 @@ fn poll(s: &mut Sash, seconds: f64, tx: &mut Tx) -> bool {
     }
     // The window opens at zero height, so a display change is placed and resized
     // before the reveal starts instead of flashing the old surface mid-slide.
-    if macos::take_display_change() {
+    if platform::take_display_change() {
         // A display came or went: resolve the configured target again, so the panel
         // follows a display back into the arrangement as soon as it is plugged in.
         s.want_place = true;
     }
     changed |= s.sync_display(tx);
     changed |= s.tick_animation();
-    // A visual bell is a short colour flash, so keep frames coming until it fades.
-    if s.tabs.iter().any(|tab| tab.bell_until() > s.now) {
-        tx.wake_after(std::time::Duration::from_millis(100));
-    }
     if !s.refined {
         s.refined = true;
         changed |= s.init_metrics();
@@ -102,6 +111,13 @@ fn poll(s: &mut Sash, seconds: f64, tx: &mut Tx) -> bool {
     changed |= s.sync_shell_edit();
     changed |= s.sync_font_edit();
     changed |= s.pump();
+    // A visual bell is a short colour flash, so keep frames coming until it fades;
+    // the frame that sees it stop must repaint to clear the fill.
+    let ringing = s.tabs.iter().any(|tab| tab.bell_until() > s.now);
+    if ringing {
+        tx.wake_after(std::time::Duration::from_millis(100));
+    }
+    changed |= bell_toggled(ringing, &BELL_RINGING);
     changed |= s.sync_find();
     changed |= s.sync_rename();
     // An incremental scrollback search keeps ticking until it has caught up.
@@ -118,7 +134,7 @@ fn poll(s: &mut Sash, seconds: f64, tx: &mut Tx) -> bool {
 }
 
 fn setup(s: &mut Sash, waker: rune::Waker) {
-    macos::watch_display_changes(waker);
+    platform::watch_display_changes(waker);
     if let Err(e) = ipc::ensure_token() {
         eprintln!("sash: external commands disabled: {e}");
     }
@@ -154,8 +170,9 @@ fn on_quit(s: &mut Sash, _tx: &mut Tx) {
     s.save_session();
 }
 
-/// A Finder launch has no terminal, so stderr would be lost. Testers can send
-/// `~/Library/Logs/Sash/sash.log` with a bug report instead.
+/// A GUI launch has no terminal, so stderr would be lost. Testers can send the
+/// platform log with a bug report instead.
+#[cfg(unix)]
 fn init_log() {
     use std::io::IsTerminal;
     use std::os::fd::AsRawFd;
@@ -166,7 +183,15 @@ fn init_log() {
     let Some(home) = std::env::var_os("HOME") else {
         return;
     };
-    let dir = std::path::PathBuf::from(home).join("Library/Logs/Sash");
+    let home = std::path::PathBuf::from(home);
+    let dir = if cfg!(target_os = "macos") {
+        home.join("Library/Logs/Sash")
+    } else {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/state"))
+            .join("sash")
+    };
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -194,10 +219,17 @@ fn init_log() {
         );
     }));
     eprintln!(
-        "--- sash {} on macOS {} ---",
+        "--- sash {} on {} {} ---",
         version_label(),
+        std::env::consts::OS,
         std::env::consts::ARCH
     );
+}
+
+#[cfg(not(unix))]
+fn init_log() {
+    // A Windows GUI launch has no stderr to redirect; the Windows pass adds a
+    // file/debugger sink before the app ships there.
 }
 
 pub fn run() {
@@ -210,7 +242,7 @@ pub fn run() {
     }
     init_log();
     let cfg = Config::load();
-    let screen = macos::preferred_screen(cfg.display).unwrap_or_default();
+    let screen = platform::preferred_screen(cfg.display).unwrap_or_default();
 
     let width = cfg
         .width
@@ -236,7 +268,7 @@ pub fn run() {
     );
 
     let spec = AppSpec {
-        families: ("Inter", "Menlo"),
+        families: ("Inter", platform::MONO_FAMILY),
         poll: Some(poll),
         on_key: Some(on_key),
         setup: Some(setup),
@@ -280,4 +312,18 @@ pub fn run() {
 
     let _ = HANDLE.set(app.handle());
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bell_reports_the_frame_where_it_stops() {
+        let last = AtomicBool::new(false);
+        assert!(bell_toggled(true, &last), "ringing starts a run of frames");
+        assert!(!bell_toggled(true, &last), "a ringing bell is not a change");
+        assert!(bell_toggled(false, &last), "the expiry frame must repaint");
+        assert!(!bell_toggled(false, &last), "and then the app can rest");
+    }
 }

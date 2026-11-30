@@ -9,7 +9,7 @@ use crate::ffi;
 
 use super::Vt;
 
-pub(crate) fn encode(vt: &mut Vt, ev: &KeyEvent) -> Vec<u8> {
+pub(crate) fn encode(vt: &mut Vt, ev: &KeyEvent, base: Option<char>) -> Vec<u8> {
     let Some(key) = map_key(&ev.key) else {
         return Vec::new();
     };
@@ -17,7 +17,10 @@ pub(crate) fn encode(vt: &mut Vt, ev: &KeyEvent) -> Vec<u8> {
         Key::Text(s) => Some(s.as_str()),
         _ => None,
     };
-    let unshifted = text.and_then(|t| t.chars().next()).map(unshifted_codepoint);
+    let consumed = consumed_mods(ev, text, base);
+    let unshifted = base
+        .map(|c| c as u32)
+        .or_else(|| text.and_then(|t| t.chars().next()).map(unshifted_codepoint));
 
     let mods = mods_bits(ev.mods);
     let (encoder, event, key_text) = vt.raw();
@@ -26,6 +29,7 @@ pub(crate) fn encode(vt: &mut Vt, ev: &KeyEvent) -> Vec<u8> {
         let _ = ffi::ghostty_key_event_set_action(event, ffi::GHOSTTY_KEY_ACTION_PRESS);
         let _ = ffi::ghostty_key_event_set_key(event, key);
         let _ = ffi::ghostty_key_event_set_mods(event, mods);
+        let _ = ffi::ghostty_key_event_set_consumed_mods(event, consumed);
         // libghostty-vt keeps the pointer instead of copying, so the bytes live in
         // `Vt::key_text` and are only reused by the next encode.
         let bytes = fill_text(key_text, text);
@@ -93,6 +97,25 @@ fn mods_bits(m: Mods) -> ffi::GhosttyMods {
     }
     if m.cmd || m.logo {
         bits |= ffi::GHOSTTY_MODS_SUPER as u16;
+    }
+    bits
+}
+
+/// The modifiers the typed text already accounts for, so the encoder does not
+/// repeat them: Shift when it changed the character and Ctrl is not held.
+///
+/// A terminal's text is the layout's output with Shift applied, so under the Kitty
+/// keyboard protocol the encoder must send that text rather than a CSI-u sequence
+/// naming the base key. Without this, Shift+Backslash (a pipe) becomes
+/// `CSI 124;2u`, which fish and other Kitty-aware readers drop.
+fn consumed_mods(ev: &KeyEvent, text: Option<&str>, base: Option<char>) -> ffi::GhosttyMods {
+    let Some(text) = text.filter(|t| !t.chars().any(char::is_control)) else {
+        return 0;
+    };
+    let differs = base.is_none_or(|base| text != base.to_string());
+    let mut bits = 0u16;
+    if ev.mods.shift && !ev.mods.ctrl && differs {
+        bits |= ffi::GHOSTTY_MODS_SHIFT as u16;
     }
     bits
 }
@@ -240,6 +263,54 @@ fn letter_key(c: char) -> ffi::GhosttyKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_backslash_types_a_pipe_under_the_kitty_protocol() {
+        // fish enables Kitty flags 5 and drops a CSI-u Shift+|, so the encoder must
+        // send the text the layout typed.
+        let mut vt = Vt::new(80, 24, 10, 20);
+        vt.write(b"\x1b[=5u");
+        let ev = KeyEvent {
+            key: Key::Text("|".into()),
+            mods: Mods {
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(vt.encode_key(&ev, Some('\\')), b"|");
+        // Even when the host cannot name the base key, the text must survive.
+        assert_eq!(vt.encode_key(&ev, None), b"|");
+    }
+
+    #[test]
+    fn shifted_punctuation_stays_text_under_the_kitty_protocol() {
+        let mut vt = Vt::new(80, 24, 10, 20);
+        vt.write(b"\x1b[=5u");
+        for (text, base) in [("A", 'a'), ("!", '1'), ("?", '/'), (":", ';'), ("|", '\\')] {
+            let ev = KeyEvent {
+                key: Key::Text(text.into()),
+                mods: Mods {
+                    shift: true,
+                    ..Default::default()
+                },
+            };
+            assert_eq!(vt.encode_key(&ev, Some(base)), text.as_bytes(), "{text}");
+        }
+    }
+
+    #[test]
+    fn shift_space_keeps_its_modifier_under_the_kitty_protocol() {
+        let mut vt = Vt::new(80, 24, 10, 20);
+        vt.write(b"\x1b[=5u");
+        let ev = KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods {
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(vt.encode_key(&ev, Some(' ')), b"[32;2u");
+    }
 
     #[test]
     fn key_text_reuses_its_buffer_and_clears_for_non_text_keys() {

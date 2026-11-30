@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Sash contributors
 // SPDX-License-Identifier: MIT
 
-//! The live working directory of a child process, via libproc.
+//! The live working directory of a child process, via libproc or /proc.
 //!
 //! Shells only report their directory through OSC 7 when the user configures it, so a
-//! new tab cannot rely on the terminal's PWD alone. macOS can answer directly.
+//! new tab cannot rely on the terminal's PWD alone. macOS and Linux can answer directly.
 
+#[cfg(target_os = "macos")]
 use std::ffi::c_void;
 use std::path::PathBuf;
 
@@ -93,7 +94,16 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
+mod imp {
+    use super::*;
+
+    pub fn cwd_of(pid: u32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+}
+
+#[cfg(not(unix))]
 mod imp {
     use super::*;
 
@@ -111,6 +121,16 @@ pub fn cwd_of(pid: u32) -> Option<PathBuf> {
 mod tests {
     #[test]
     fn our_own_cwd_is_visible_to_libproc() {
+        let here = std::env::current_dir().unwrap();
+        let seen = super::cwd_of(std::process::id()).expect("self cwd");
+        assert_eq!(seen.canonicalize().unwrap(), here.canonicalize().unwrap());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    #[test]
+    fn our_own_cwd_is_visible_through_proc() {
         let here = std::env::current_dir().unwrap();
         let seen = super::cwd_of(std::process::id()).expect("self cwd");
         assert_eq!(seen.canonicalize().unwrap(), here.canonicalize().unwrap());
