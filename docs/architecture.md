@@ -25,7 +25,7 @@ libghostty is extended, not duplicated here.
 | `src/app.rs` | `Sash` state, tabs and panes, selection, find, palette, rename/menu, confirm and paste UI, effects, session save/restore, display placement, slide animation clock, the Rune view (tab bar + pane grids + tabbed settings page) |
 | `src/tray.rs` | `tray-icon` (NSStatusItem on macOS, the notification area on Windows, StatusNotifierItem on Linux), with a generated ghost glyph; left-click can toggle the panel and right-click opens the menu |
 | `src/integration.rs` | optional OSC 133 shell snippets and the guarded rc-file installer for zsh, bash and fish |
-| `src/ipc.rs` | `sash open/run/toggle/settings/new-tab` client and the token-guarded distributed-notification listener |
+| `src/ipc.rs` | `sash open/run/toggle/settings/new-tab` client and the token-guarded Unix-socket listener (0600, in the config directory) |
 | `src/platform/` | Shared `Screen`/`Display` geometry and per-desktop backends: AppKit menu-bar insets, panel level and physical-top placement on macOS; Rune monitor and work-area queries on Windows; X11/XWayland monitor queries on Linux. |
 | `src/lib.rs` | AppSpec wiring: panel options, global shortcut, poll loop, key routing |
 

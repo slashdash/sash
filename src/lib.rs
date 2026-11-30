@@ -168,6 +168,7 @@ fn on_ime(s: &mut Sash, ev: &rune::Ime, _tx: &mut Tx) -> bool {
 
 fn on_quit(s: &mut Sash, _tx: &mut Tx) {
     s.save_session();
+    ipc::cleanup();
 }
 
 /// A GUI launch has no terminal, so stderr would be lost. Testers can send the
@@ -239,6 +240,11 @@ pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if ipc::wants_cli(&args) {
         std::process::exit(ipc::cli(&args));
+    }
+    // A second GUI launch reveals the running instance instead of starting
+    // another one that would compete for the hotkey and the socket.
+    if ipc::is_second_launch(&args) && ipc::forward_second_launch() {
+        return;
     }
     init_log();
     let cfg = Config::load();

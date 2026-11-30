@@ -18,7 +18,7 @@ All notable changes to Sash are recorded here. The format follows
 - Shell-integration installer for zsh, bash and fish, which appends guarded
   OSC 133 hooks for prompt jumps, command-finished notices and cwd tracking.
 - Command-line client: `sash open`, `run`, `new-tab`, `toggle` and `settings`
-  reach the running instance through a token-guarded distributed notification.
+  reach the running instance through a token-guarded Unix socket.
 
 ### Fixed
 
@@ -38,6 +38,10 @@ All notable changes to Sash are recorded here. The format follows
   video).
 - A config file that cannot be read is no longer overwritten with defaults, and
   opacity is clamped to the settings range.
+- External commands now use a 0600 Unix socket instead of a broadcast
+  distributed notification, so the token is never exposed to other local
+  processes. The client waits for an acknowledgement, and a second launch hands
+  off to the running instance instead of starting another.
 - The bash integration reports command end and exit status once per command and
   no longer counts a blank Enter as a command.
 

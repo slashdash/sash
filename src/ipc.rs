@@ -3,20 +3,18 @@
 
 //! External control: `sash open`, `sash run`, `sash toggle` and friends.
 //!
-//! A second launch does not start a second app. It posts a distributed
-//! notification to the running instance and exits. The notification carries a
-//! token that lives in a 0600 file under the config directory, so a sandboxed
-//! process cannot inject commands into the terminal even though it can post
-//! notifications.
+//! The app listens on a Unix socket in the config directory. The socket is
+//! 0600 and the directory holding it is 0700, so only the user who owns the
+//! session can connect; the request also carries the token from the 0600
+//! `ipc-token` file as a second check. Nothing is broadcast: an earlier
+//! design posted the token in a distributed notification, which any local
+//! observer could read and replay.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-
-/// Distributed notification name. Scoped by the app's bundle identifier.
-pub const NOTIFICATION: &str = "dev.sash.terminal.command";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -35,13 +33,14 @@ pub enum ExternalCommand {
     Settings,
 }
 
+#[cfg(unix)]
 #[derive(Serialize)]
 struct Outgoing<'a> {
     token: &'a str,
     command: &'a ExternalCommand,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[derive(Deserialize)]
 struct Incoming {
     token: String,
@@ -57,6 +56,12 @@ pub fn wants_cli(args: &[String]) -> bool {
         Some("-h" | "--help" | "help") => true,
         Some(arg) => !arg.starts_with('-') && !arg.starts_with("-psn_"),
     }
+}
+
+/// Whether these arguments mean "open the app", including Finder's legacy
+/// `-psn_` marker and Rune's tooling flags, which must never be forwarded.
+pub fn is_second_launch(args: &[String]) -> bool {
+    args.is_empty() || args.iter().all(|arg| arg.starts_with("-psn_"))
 }
 
 /// Run the command-line front end. Returns the process exit code; the app
@@ -156,13 +161,12 @@ pub fn usage() {
 
 /// App startup: make sure the token exists before the listener is installed.
 pub fn ensure_token() -> Result<String, String> {
+    let dir = Config::dir();
+    create_private_dir(&dir)?;
     if let Some(token) = read_token() {
         return Ok(token);
     }
     let token = random_token()?;
-    let dir = Config::dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let path = dir.join("ipc-token");
     #[cfg(unix)]
     {
@@ -193,6 +197,25 @@ pub fn ensure_token() -> Result<String, String> {
     Ok(token)
 }
 
+/// The config directory holds the token and the socket, so it is 0700.
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        if dir.is_absolute() {
+            restrict(dir, 0o700);
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    Ok(())
+}
+
 fn read_token() -> Option<String> {
     let text = std::fs::read_to_string(Config::dir().join("ipc-token")).ok()?;
     let token = text.trim();
@@ -209,100 +232,172 @@ fn random_token() -> Result<String, String> {
     Ok(out)
 }
 
+#[cfg(unix)]
+fn socket_path() -> PathBuf {
+    Config::dir().join("ipc.sock")
+}
+
+#[cfg(unix)]
+fn no_running() -> String {
+    "no running Sash (launch it once first)".to_string()
+}
+
+/// Send one command and wait for the running app to acknowledge it.
 fn send(command: &ExternalCommand) -> Result<(), String> {
-    let token = read_token().ok_or_else(|| {
-        "no running Sash (the token appears after the app has launched once)".to_string()
-    })?;
-    let payload = serde_json::to_string(&Outgoing {
-        token: &token,
-        command,
-    })
-    .map_err(|e| e.to_string())?;
-    post(&payload)
-}
-
-/// Windows and Linux builds have no distributed notification bridge; the app is
-/// macOS-only today, and a cross-platform socket is deliberately left for later.
-#[cfg(not(target_os = "macos"))]
-fn post(_payload: &str) -> Result<(), String> {
-    Err("sash commands are only available on macOS".into())
-}
-
-#[cfg(target_os = "macos")]
-fn post(payload: &str) -> Result<(), String> {
-    use objc2_foundation::{MainThreadMarker, NSDistributedNotificationCenter, NSString};
-
-    MainThreadMarker::new().ok_or_else(|| "sash commands need the main thread".to_string())?;
-    let center = NSDistributedNotificationCenter::defaultCenter();
-    let name = NSString::from_str(NOTIFICATION);
-    let object = NSString::from_str(payload);
-    // SAFETY: the centre and strings live for the call; userInfo is nil.
-    unsafe {
-        center.postNotificationName_object_userInfo_deliverImmediately(
-            &name,
-            Some(&object),
-            None,
-            true,
-        );
+    #[cfg(unix)]
+    {
+        let token = read_token().ok_or_else(no_running)?;
+        match request(&socket_path(), &token, command)? {
+            reply if reply == "ok" => Ok(()),
+            reply => Err(format!("Sash refused the command: {reply}")),
+        }
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+        Err("sash commands are not available on Windows yet".into())
+    }
+}
+
+/// A second GUI launch hands a reveal to the running instance and exits.
+pub fn forward_second_launch() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        if read_token().is_none() || UnixStream::connect(socket_path()).is_err() {
+            return false;
+        }
+        let _ = send(&ExternalCommand::Toggle);
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Remove the socket on a clean quit. A crash leaves it for the next launch.
+pub fn cleanup() {
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(socket_path());
+}
+
+#[cfg(unix)]
+fn restrict(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+#[cfg(unix)]
+fn request(path: &Path, token: &str, command: &ExternalCommand) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let mut stream = UnixStream::connect(path).map_err(|_| no_running())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let payload = serde_json::to_string(&Outgoing { token, command }).map_err(|e| e.to_string())?;
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|()| stream.write_all(b"\n"))
+        .map_err(|e| format!("could not send the command: {e}"))?;
+    let mut reply = String::new();
+    BufReader::new(stream)
+        .read_line(&mut reply)
+        .map_err(|e| format!("Sash did not answer: {e}"))?;
+    let reply = reply.trim();
+    if reply.is_empty() {
+        return Err("Sash closed the connection without answering".into());
+    }
+    Ok(reply.to_string())
 }
 
 /// Listen for commands from a second launch. Called once from the app's setup.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn listen() {
-    use std::ptr::NonNull;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::OnceLock;
-
-    use block2::RcBlock;
-    use objc2_foundation::{
-        NSDistributedNotificationCenter, NSNotification, NSOperationQueue, NSString,
-    };
 
     static LISTENING: OnceLock<()> = OnceLock::new();
     if LISTENING.set(()).is_err() {
         return;
     }
-    let Some(handle) = crate::handle().cloned() else {
+    let Some(handle) = crate::handle() else {
         return;
     };
     let Some(token) = read_token() else {
         return;
     };
-    let center = NSDistributedNotificationCenter::defaultCenter();
-    let name = NSString::from_str(NOTIFICATION);
-    let queue = NSOperationQueue::mainQueue();
-    let block = RcBlock::new(move |note: NonNull<NSNotification>| {
-        // SAFETY: the notification is live for the callback's duration.
-        let note = unsafe { note.as_ref() };
-        let Some(object) = note.object() else {
-            return;
-        };
-        let Ok(text) = object.downcast::<NSString>() else {
-            return;
-        };
-        let Ok(incoming) = serde_json::from_str::<Incoming>(&text.to_string()) else {
-            return;
-        };
-        if incoming.token != token {
+    let path = socket_path();
+    // sun_path is 104 bytes on macOS; leave room for the trailing NUL.
+    if path.as_os_str().len() > 100 {
+        eprintln!(
+            "sash: IPC socket path is too long ({}); external commands disabled",
+            path.display()
+        );
+        return;
+    }
+    // A crashed instance leaves the file behind, but a live one answers.
+    if UnixStream::connect(&path).is_ok() {
+        eprintln!("sash: another instance owns {}", path.display());
+        return;
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("sash: could not listen on {}: {e}", path.display());
             return;
         }
-        handle.update(move |sash, tx| sash.handle_external(incoming.command, tx));
+    };
+    restrict(&path, 0o600);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                continue;
+            };
+            let handle = handle.clone();
+            let token = token.clone();
+            std::thread::spawn(move || serve(stream, &handle, &token));
+        }
     });
-    // SAFETY: registration runs on the main thread; AppKit copies the block and
-    // owns the observer token for the life of the process, so both may be leaked.
-    unsafe {
-        let observer = center.addObserverForName_object_queue_usingBlock(
-            Some(&name),
-            None,
-            Some(&queue),
-            &block,
-        );
-        std::mem::forget(observer);
-    }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(unix)]
+fn serve(
+    mut stream: std::os::unix::net::UnixStream,
+    handle: &crate::AppHandle<crate::app::Sash>,
+    token: &str,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut line = String::new();
+    let reply = match BufReader::new(&stream).read_line(&mut line) {
+        Ok(0) | Err(_) => return,
+        Ok(_) => match serde_json::from_str::<Incoming>(&line) {
+            Ok(incoming) if incoming.token == token => {
+                let (done, wait) = mpsc::channel();
+                let command = incoming.command;
+                handle.update(move |sash, tx| {
+                    sash.handle_external(command, tx);
+                    let _ = done.send(());
+                });
+                match wait.recv_timeout(Duration::from_secs(5)) {
+                    Ok(()) => "ok".to_string(),
+                    Err(_) => "timeout".to_string(),
+                }
+            }
+            Ok(_) => "denied".to_string(),
+            Err(_) => "bad request".to_string(),
+        },
+    };
+    let _ = stream.write_all(format!("{reply}\n").as_bytes());
+}
+
+#[cfg(not(unix))]
 pub fn listen() {}
 
 #[cfg(test)]
@@ -321,6 +416,14 @@ mod tests {
         assert!(wants_cli(&args(&["open", "."])));
         assert!(wants_cli(&args(&["--help"])));
         assert!(!wants_cli(&[]));
+    }
+
+    #[test]
+    fn only_a_plain_launch_is_a_second_launch() {
+        assert!(is_second_launch(&[]));
+        assert!(is_second_launch(&args(&["-psn_0_123"])));
+        assert!(!is_second_launch(&args(&["--snap", "out.png"])));
+        assert!(!is_second_launch(&args(&["open", "."])));
     }
 
     #[test]
@@ -343,5 +446,49 @@ mod tests {
     #[test]
     fn an_empty_run_is_an_error() {
         assert!(parse(&args(&["run"])).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_request_carries_the_token_and_waits_for_the_answer() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("sash-ipc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ipc.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let incoming: Incoming = serde_json::from_str(&line).unwrap();
+            assert_eq!(incoming.token, "secret");
+            assert!(matches!(incoming.command, ExternalCommand::Toggle));
+            stream.write_all(b"ok\n").unwrap();
+        });
+        assert_eq!(
+            request(&path, "secret", &ExternalCommand::Toggle),
+            Ok("ok".into())
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_socket_says_no_running_sash() {
+        let dir = std::env::temp_dir().join(format!("sash-ipc-dead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = request(
+            &dir.join("missing.sock"),
+            "secret",
+            &ExternalCommand::Toggle,
+        )
+        .unwrap_err();
+        assert!(error.contains("no running Sash"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

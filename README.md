@@ -164,8 +164,9 @@ SASH="$HOME/Applications/Sash.app/Contents/MacOS/sash"
 ```
 
 `open` accepts a directory or a file (the file opens in its parent directory).
-The commands travel over a distributed notification guarded by a token in
-`~/.config/sash/ipc-token`; there is no listening port. A relative path is
+The commands travel over a 0600 Unix socket in `~/.config/sash/`, authenticated
+by the 0600 `ipc-token` beside it; nothing is broadcast, there is no listening
+port, and the client waits for the app's acknowledgement. A relative path is
 resolved against the caller's directory before it is sent.
 
 ## Keyboard shortcuts
