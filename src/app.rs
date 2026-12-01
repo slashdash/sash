@@ -80,6 +80,10 @@ pub struct Pane {
     pub bell_until: f64,
     /// Bytes to send once the shell has drawn its first prompt, for `sash run`.
     pub pending_input: Option<Vec<u8>>,
+    /// The user has sent this shell input (keys, paste, mouse or `sash run`).
+    /// Output before that is the shell's own startup banner and prompt, which
+    /// is not something the tab should be marked unread for.
+    pub received_input: bool,
     /// The grid size this pane gets from its share of the panel.
     pub metrics: Metrics,
     /// Its slice of the terminal area, in points, set by `Sash::relayout`.
@@ -131,6 +135,7 @@ impl Pane {
                 progress: None,
                 bell_until: 0.0,
                 pending_input: None,
+                received_input: false,
                 metrics,
                 rect: Rect::default(),
             };
@@ -199,6 +204,7 @@ impl Pane {
                 progress: None,
                 bell_until: 0.0,
                 pending_input: None,
+                received_input: false,
                 metrics,
                 rect: Rect::default(),
             },
@@ -215,10 +221,20 @@ impl Pane {
                     progress: None,
                     bell_until: 0.0,
                     pending_input: None,
+                    received_input: false,
                     metrics,
                     rect: Rect::default(),
                 }
             }
+        }
+    }
+
+    /// Forward bytes the user asked for and remember that this shell has been
+    /// used, so its startup output no longer counts as unread activity.
+    fn send(&mut self, bytes: &[u8]) {
+        if let Some(pty) = self.pty.as_mut() {
+            pty.write(bytes);
+            self.received_input = true;
         }
     }
 
@@ -1159,9 +1175,7 @@ impl Sash {
             return;
         };
         let bytes = tab.vt.encode_mouse(action, button, px, py, mods);
-        if let Some(pty) = tab.pty.as_mut() {
-            pty.write(&bytes);
-        }
+        tab.send(&bytes);
         tab.vt.scroll_to_bottom();
     }
 
@@ -2634,9 +2648,7 @@ impl Sash {
                 let Some(tab) = self.active_tab_mut() else {
                     return true;
                 };
-                if let Some(pty) = tab.pty.as_mut() {
-                    pty.write(text.as_bytes());
-                }
+                tab.send(text.as_bytes());
                 tab.vt.scroll_to_bottom();
                 self.selection = None;
                 true
@@ -2675,13 +2687,16 @@ impl Sash {
                     if !bytes.is_empty() {
                         pane.vt.write(&bytes);
                         changed = true;
-                        if !active_tab {
+                        // A shell's own startup banner and prompt is not news:
+                        // only output after the user has used the pane counts.
+                        if !active_tab && pane.received_input {
                             tab.unread = true;
                         }
                         // The first output means the shell has drawn its prompt and
                         // is ready for the queued `sash run` command.
                         if let Some(input) = pane.pending_input.take() {
                             pty.write(&input);
+                            pane.received_input = true;
                         }
                     }
                     let replies = pane.vt.take_replies();
@@ -2909,9 +2924,7 @@ impl Sash {
             return;
         };
         let bytes = paste_bytes(&pending.text, pane.vt.bracketed_paste());
-        if let Some(pty) = pane.pty.as_mut() {
-            pty.write(&bytes);
-        }
+        pane.send(&bytes);
         pane.vt.scroll_to_bottom();
         self.selection = None;
     }
@@ -3207,9 +3220,7 @@ impl Sash {
         };
         let bytes = tab.vt.encode_key(ev, tx.key_base());
         if !bytes.is_empty() {
-            if let Some(pty) = tab.pty.as_mut() {
-                pty.write(&bytes);
-            }
+            tab.send(&bytes);
             tab.vt.scroll_to_bottom();
             self.selection = None;
         }

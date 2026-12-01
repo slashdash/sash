@@ -27,6 +27,9 @@ All notable changes to Sash are recorded here. The format follows
   `|` instead of a CSI-u sequence they drop.
 - The cursor repaints after cursor-only moves (Left/Right at a prompt, hide,
   show and style changes), and the visual bell clears when it stops ringing.
+- Opening several tabs quickly no longer leaves hollow unread rings on them: a
+  shell's own startup banner and prompt only count as unread once the pane has
+  actually been used.
 - New tabs open in the active tab's directory, or the home directory when there
   is none, instead of `/`; a pane gets a real rect when the panel reopens after
   the last tab closes, and focusing another pane while zoomed no longer leaves a
