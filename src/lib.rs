@@ -123,6 +123,8 @@ fn poll(s: &mut Sash, seconds: f64, tx: &mut Tx) -> bool {
     changed |= s.sync_shell_edit();
     changed |= s.sync_font_edit();
     changed |= s.pump();
+    // A tab switched from the keyboard or a menu brings its chip into the strip.
+    s.reveal_active(tx);
     // A visual bell is a short colour flash, so keep frames coming until it fades;
     // the frame that sees it stop must repaint to clear the fill.
     let ringing = s.tabs.iter().any(|tab| tab.bell_until() > s.now);

@@ -48,6 +48,9 @@ Rune draws the frame; libghostty-vt owns every byte of terminal state.
 - Tabs take their title's width with a 120 pt minimum, or divide the strip
   equally with `tabs_fill_width`. The active tab can be marked with a dot,
   underline, whole tab or coloured text.
+- When the tabs outgrow the strip it scrolls: swipe sideways on a trackpad,
+  turn the wheel over the strip, or hold Shift and wheel. The edges fade while
+  chips are hidden, and selecting a tab brings it into view.
 - A hollow ring marks output you have not seen; a program's OSC 9;4 progress
   draws along the strip. With one unpinned tab the strip collapses; a pinned tab
   keeps it.

@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use portable_pty::CommandBuilder;
 use rune::tok::{self, Theme};
 use rune::{
-    Align, AppHandle, Color, Cx, DisplayTarget, Drag, El, Family, Key, KeyEvent, Mods,
-    OverlayPlacement, Phase, PointerButton, ScreenEdge, ScrollSpec, Shortcut, ShortcutError,
-    ShortcutId, TextEdit, TextStyle, Transition, Tx, col, el, row, spacer, text, text_input,
+    Align, AppHandle, Color, Cx, DisplayTarget, Drag, El, Family, Key, KeyEvent, Live, Mods,
+    OverlayPlacement, Phase, PointerButton, ScreenEdge, ScrollPos, ScrollSpec, Shortcut,
+    ShortcutError, ShortcutId, TextEdit, TextStyle, Transition, Tx, col, el, row, spacer, text,
+    text_input,
 };
 
 use crate::ffi;
@@ -341,6 +342,36 @@ fn calculate_tab_widths(
     vec![width; natural.len()]
 }
 
+/// The room the chips get in the bar once the plus, the settings button and the
+/// hotkey hint have theirs: everything left between the padding, with the four
+/// gaps the bar lays around the strip and the controls.
+fn tab_strip_space(window_width: f32, hotkey_width: f32) -> f32 {
+    (window_width - PAD_X * 2.0 - TAB_CONTROLS_WIDTH - hotkey_width - TAB_GAP * 4.0).max(1.0)
+}
+
+/// The width the strip shows: the chips' own width while they fit, and the
+/// bar's room for them once they overflow and scroll.
+fn tab_strip_width(chips: &[f32], space: f32) -> f32 {
+    let content = chips.iter().sum::<f32>() + TAB_GAP * chips.len().saturating_sub(1) as f32;
+    content.min(space)
+}
+
+/// The chip under window point `x` for a strip scrolled to `scroll`: none in
+/// the gaps between chips and none past the strip's own edges.
+fn tab_at_strip_x(widths: &[f32], strip: f32, scroll: f32, x: f32) -> Option<usize> {
+    if x < PAD_X || x > PAD_X + strip {
+        return None;
+    }
+    let mut left = PAD_X - scroll;
+    for (index, width) in widths.iter().enumerate() {
+        if x >= left && x <= left + width {
+            return Some(index);
+        }
+        left += width + TAB_GAP;
+    }
+    None
+}
+
 /// A tab is one or more panes plus the split tree that lays them out. Every pane
 /// owns its own libghostty terminal; the tree is only geometry and focus.
 pub struct Tab {
@@ -575,6 +606,13 @@ pub struct Sash {
     pub pre_max: Option<Option<f32>>,
     /// The ⌘P quick open overlay.
     pub palette: Palette,
+    /// Where the tab strip is scrolled to. The strip owns the offset; Sash reads
+    /// it back to hit-test a drop and to turn a wheel into more scrolling.
+    pub strip_scroll: Live<f32>,
+    /// The active tab the strip has brought into view, so a keyboard switch or
+    /// a restored session scrolls its chip in and a redraw of the same tab does
+    /// not.
+    pub strip_active: Option<usize>,
     /// The tab bar context menu, anchored at the secondary press.
     pub tab_menu: Option<TabMenu>,
     /// The inline tab rename field.
@@ -859,6 +897,8 @@ impl Sash {
             last_bell: f64::NEG_INFINITY,
             pre_max: None,
             palette: Palette::new(),
+            strip_scroll: Live::new(0.0),
+            strip_active: None,
             tab_menu: None,
             rename: None,
             welcome,
@@ -1116,23 +1156,36 @@ impl Sash {
                     + 15.0
             })
             .collect::<Vec<_>>();
-        let hotkey = rune::text::advance(
-            &pretty_hotkey(&self.cfg.hotkey),
-            self.small_style(400.0, 11.0),
-        );
-        calculate_tab_widths(self.width, hotkey, &natural, self.cfg.tabs_fill_width)
+        calculate_tab_widths(
+            self.width,
+            self.hotkey_width(),
+            &natural,
+            self.cfg.tabs_fill_width,
+        )
     }
 
-    /// The tab whose chip contains `x`, using exactly the widths the strip draws.
+    fn hotkey_width(&self) -> f32 {
+        rune::text::advance(
+            &pretty_hotkey(&self.cfg.hotkey),
+            self.small_style(400.0, 11.0),
+        )
+    }
+
+    /// The chips' widths and the width the strip shows them in. When the chips
+    /// ask for more than the bar has, the strip keeps the bar's room and the
+    /// chips scroll inside it instead of running off the edge unreachable.
+    fn tab_strip(&self) -> (Vec<f32>, f32) {
+        let widths = self.tab_widths();
+        let space = tab_strip_space(self.width, self.hotkey_width());
+        let strip = tab_strip_width(&widths, space);
+        (widths, strip)
+    }
+
+    /// The tab whose chip contains `x`, using exactly the widths the strip draws
+    /// and where it is scrolled to.
     pub fn tab_at_x(&self, x: f32) -> Option<usize> {
-        let mut left = PAD_X;
-        for (index, width) in self.tab_widths().into_iter().enumerate() {
-            if x >= left && x <= left + width {
-                return Some(index);
-            }
-            left += width + TAB_GAP;
-        }
-        None
+        let (widths, strip) = self.tab_strip();
+        tab_at_strip_x(&widths, strip, self.strip_scroll.get(), x)
     }
 
     /// The grid cell under a point in the terminal element's local space, which
@@ -2323,6 +2376,18 @@ impl Sash {
         self.wheel.reset();
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.unread = false;
+        }
+    }
+
+    /// Bring the active tab's chip into the strip's view when a switch from the
+    /// keyboard or a menu puts it off screen.
+    pub fn reveal_active(&mut self, tx: &mut Tx) {
+        if self.strip_active == Some(self.active) {
+            return;
+        }
+        self.strip_active = Some(self.active);
+        if self.tab_bar_visible() {
+            tx.scroll_into_view(format!("tab-{}", self.active));
         }
     }
 
@@ -3674,7 +3739,7 @@ fn resize_handle(s: &Sash) -> El {
 fn tab_bar(s: &Sash) -> El {
     let t = s.theme();
     let accent = srgb(ACCENT, 1.0);
-    let widths = s.tab_widths();
+    let (widths, strip_width) = s.tab_strip();
     let mut bar = row()
         .key("tabbar")
         .w_full()
@@ -3683,6 +3748,11 @@ fn tab_bar(s: &Sash) -> El {
         .gap(TAB_GAP)
         .center_y()
         .fill(Color::WHITE.alpha(0.02));
+    let mut strip = row()
+        .key("tabstrip-content")
+        .h(TAB_H)
+        .gap(TAB_GAP)
+        .center_y();
 
     for (i, tab) in s.tabs.iter().enumerate() {
         let active = i == s.active;
@@ -3809,8 +3879,36 @@ fn tab_bar(s: &Sash) -> El {
                     .a11y_hidden(),
             );
         }
-        bar = bar.child(chip);
+        strip = strip.child(chip);
     }
+
+    // The chips scroll sideways in the bar's remaining room once they overflow;
+    // the edges fade while chips are hidden under them. The wheel scrolls the
+    // strip too, so a mouse without a horizontal axis still reaches every tab.
+    let scroll = s.strip_scroll.clone();
+    let tabs = row()
+        .key("tabstrip")
+        .w(strip_width)
+        .h(TAB_H)
+        .scroll_x()
+        .scroll_edge_fade(14.0)
+        .on_scroll_offset(move |at: ScrollPos| {
+            scroll.set(at.offset[0]);
+        })
+        .on_wheel(|s: &mut Sash, ev, tx| {
+            // Positive deltas move the content right, so the strip moves back.
+            let delta = if ev.dx.abs() > ev.dy.abs() {
+                ev.dx
+            } else {
+                ev.dy
+            };
+            if delta != 0.0 {
+                let to = (s.strip_scroll.get() - delta).max(0.0);
+                tx.scroll_to_x("tabstrip", to);
+            }
+            true
+        })
+        .child(strip);
 
     if let Some(progress) = s.tabs.get(s.active).and_then(|tab| tab.progress()) {
         let fraction = progress
@@ -3871,11 +3969,15 @@ fn tab_bar(s: &Sash) -> El {
                 .color(t.text_secondary),
         );
 
-    bar.child(plus).child(spacer()).child(settings).child(
-        text(pretty_hotkey(&s.cfg.hotkey))
-            .font(s.small_style(400.0, 11.0))
-            .color(t.text_secondary.alpha(0.55)),
-    )
+    bar.child(tabs)
+        .child(plus)
+        .child(spacer())
+        .child(settings)
+        .child(
+            text(pretty_hotkey(&s.cfg.hotkey))
+                .font(s.small_style(400.0, 11.0))
+                .color(t.text_secondary.alpha(0.55)),
+        )
 }
 
 fn tab_color(index: u8) -> Option<Color> {
@@ -6415,6 +6517,41 @@ mod tests {
             [TAB_MIN_FILL_WIDTH]
         );
         assert!(calculate_tab_widths(1_000.0, 80.0, &[], true).is_empty());
+    }
+
+    #[test]
+    fn the_strip_takes_the_bars_room_once_the_chips_overflow() {
+        // Three title-sized chips and their gaps fit in the bar's room.
+        let space = tab_strip_space(1_000.0, 80.0);
+        assert_eq!(
+            space,
+            1_000.0 - PAD_X * 2.0 - TAB_CONTROLS_WIDTH - 80.0 - 4.0 * TAB_GAP
+        );
+        assert_eq!(tab_strip_width(&[120.0, 120.0, 120.0], space), 366.0);
+        // Forty of them do not: the strip keeps the room and the chips scroll in it.
+        let many = vec![120.0; 40];
+        assert_eq!(tab_strip_width(&many, space), space);
+        assert_eq!(tab_strip_width(&[], space), 0.0);
+    }
+
+    #[test]
+    fn hit_testing_follows_the_strip_scroll() {
+        let widths = [120.0, 120.0, 120.0, 120.0];
+        let strip = 300.0;
+        // At rest, x = PAD_X is the first chip and its right edge the 120 pt mark.
+        assert_eq!(tab_at_strip_x(&widths, strip, 0.0, PAD_X), Some(0));
+        assert_eq!(tab_at_strip_x(&widths, strip, 0.0, PAD_X + 123.0), Some(1));
+        // Scrolled 123 pt, the second chip slides under the strip's left edge.
+        assert_eq!(tab_at_strip_x(&widths, strip, 123.0, PAD_X + 6.0), Some(1));
+        // Nothing left of the strip, though the first chips are still laid out there.
+        assert_eq!(tab_at_strip_x(&widths, strip, 123.0, PAD_X - 1.0), None);
+        // Points in a gap, and past the strip, are no chip at all.
+        assert_eq!(tab_at_strip_x(&widths, strip, 240.0, PAD_X + 4.0), None);
+        assert_eq!(tab_at_strip_x(&widths, strip, 0.0, PAD_X + 121.0), None);
+        assert_eq!(
+            tab_at_strip_x(&widths, strip, 0.0, PAD_X + strip + 1.0),
+            None
+        );
     }
 
     #[test]

@@ -22,6 +22,9 @@ All notable changes to Sash are recorded here. The format follows
   OSC 133 hooks for prompt jumps, command-finished notices and cwd tracking.
 - Command-line client: `sash open`, `run`, `new-tab`, `toggle` and `settings`
   reach the running instance through a token-guarded Unix socket.
+- The tab strip scrolls when the tabs outgrow it: a sideways trackpad swipe or
+  the wheel over the strip reaches every tab, the edges fade while chips are
+  hidden under them, and selecting a tab scrolls it into view.
 
 ### Fixed
 
