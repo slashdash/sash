@@ -22,6 +22,10 @@ pub const FLAG_INVERSE: u16 = 1 << 4;
 pub const FLAG_INVISIBLE: u16 = 1 << 5;
 pub const FLAG_STRIKETHROUGH: u16 = 1 << 6;
 pub const FLAG_OVERLINE: u16 = 1 << 7;
+/// The underline style, stored in bits 8-10 of libghostty's style flags: zero is
+/// none, 1 single, 2 double, 3 curly, 4 dotted, 5 dashed. Any non-zero value is
+/// underlined here; only double draws more than one line.
+pub const FLAG_UNDERLINE: u16 = 0x7 << 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rgb {
@@ -64,6 +68,10 @@ pub struct Cell {
     pub bg: Option<Rgb>,
     pub flags: u16,
     pub selected: bool,
+    /// The cell holds the lead of a two-column glyph.
+    pub wide: bool,
+    /// The empty spacer cell after a two-column glyph's lead.
+    pub wide_tail: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,12 +86,19 @@ pub enum CursorStyle {
 pub struct Grid {
     pub cols: u16,
     pub rows: u16,
+    /// Absolute content row of viewport row 0: the scrollbar's offset plus the
+    /// rows already evicted from a full scrollback. Selection positions name
+    /// content rows, so they differ from viewport rows by this much.
+    pub offset: u64,
     pub cells: Vec<Cell>,
     pub default_fg: Rgb,
     pub default_bg: Rgb,
     pub palette: Vec<Rgb>,
     pub cursor: Option<(u16, u16)>,
     pub cursor_visible: bool,
+    /// The cursor sits on the second cell of a wide glyph, so a caret must cover
+    /// both cells instead of starting at the reported column.
+    pub cursor_wide_tail: bool,
     pub cursor_style: Option<CursorStyle>,
 }
 
@@ -93,6 +108,19 @@ impl Grid {
             return None;
         }
         self.cells.get(y as usize * self.cols as usize + x as usize)
+    }
+
+    /// The absolute content row of a viewport row.
+    pub fn content_y(&self, y: u16) -> u32 {
+        u32::try_from(self.offset)
+            .unwrap_or(u32::MAX)
+            .saturating_add(y as u32)
+    }
+
+    /// The viewport row of an absolute content row, when the snapshot still holds it.
+    pub fn viewport_y(&self, y: u32) -> Option<u16> {
+        let row = y.checked_sub(u32::try_from(self.offset).ok()?)?;
+        (row < self.rows as u32).then_some(row as u16)
     }
 }
 
@@ -438,6 +466,15 @@ pub struct Vt {
     host: Box<Host>,
     grid: Grid,
     need_full: bool,
+    /// Rows that have fallen off the top of the retained scrollback. Adding
+    /// this to the scrollbar offset gives a content row id that survives
+    /// eviction instead of rebinding to whatever slid into the same slot.
+    evicted: u64,
+    /// The scrollbar total from the previous refresh, to notice eviction.
+    last_total: Option<u64>,
+    /// Whether rows were evicted since the app last asked. A selection names
+    /// content rows, so the app drops it when history is trimmed underneath it.
+    eviction_seen: bool,
 }
 
 impl Vt {
@@ -556,6 +593,9 @@ impl Vt {
                 search: std::ptr::null_mut(),
                 host,
                 need_full: true,
+                evicted: 0,
+                last_total: None,
+                eviction_seen: false,
                 grid: Grid {
                     cols,
                     rows,
@@ -928,6 +968,21 @@ impl Vt {
     /// Snapshot the grid. Only rows libghostty-vt reports dirty are rebuilt, so calling
     /// this every frame stays cheap.
     pub fn refresh(&mut self, force_full: bool) -> bool {
+        // Selection positions name content rows, so every snapshot records which
+        // scrollback row its first viewport row comes from. The scrollbar offset
+        // is relative to the retained scrollback; adding the cumulative evicted
+        // count keeps that id stable when old rows fall off the top.
+        let bar = self.scrollbar();
+        if let Some(bar) = bar {
+            if let Some(previous) = self.last_total
+                && bar.total < previous
+            {
+                self.evicted = self.evicted.saturating_add(previous - bar.total);
+                self.eviction_seen = true;
+            }
+            self.last_total = Some(bar.total);
+        }
+        self.grid.offset = self.evicted.saturating_add(bar.map_or(0, |bar| bar.offset));
         unsafe {
             // Per-frame path: a failed update must not take the whole app down.
             if ffi::ghostty_render_state_update(self.render, self.term) != ffi::GHOSTTY_SUCCESS {
@@ -952,6 +1007,7 @@ impl Vt {
             let previous = (
                 self.grid.cursor,
                 self.grid.cursor_visible,
+                self.grid.cursor_wide_tail,
                 self.grid.cursor_style,
             );
             let mut cursor = ffi::GhosttyRenderStateCursor {
@@ -965,6 +1021,7 @@ impl Vt {
             ) == ffi::GHOSTTY_SUCCESS
             {
                 self.grid.cursor_visible = cursor.visible && cursor.viewport_has_value;
+                self.grid.cursor_wide_tail = cursor.viewport_has_value && cursor.wide_tail;
                 self.grid.cursor = if cursor.viewport_has_value {
                     Some((cursor.viewport_x, cursor.viewport_y))
                 } else {
@@ -982,6 +1039,7 @@ impl Vt {
                 != (
                     self.grid.cursor,
                     self.grid.cursor_visible,
+                    self.grid.cursor_wide_tail,
                     self.grid.cursor_style,
                 );
             if dirty == ffi::GHOSTTY_RENDER_STATE_DIRTY_FALSE && !full {
@@ -998,6 +1056,8 @@ impl Vt {
                     cell.bg = None;
                     cell.flags = 0;
                     cell.selected = false;
+                    cell.wide = false;
+                    cell.wide_tail = false;
                 }
             }
 
@@ -1149,6 +1209,10 @@ impl Vt {
     }
 
     unsafe fn read_row_cells(&mut self, y: u16, cols: usize, default_fg: Rgb, default_bg: Rgb) {
+        // Mode 2027 decides whether a cluster is laid out as one grapheme or as
+        // its separate codepoints; measuring with the wrong rule marks a VS16
+        // heart as wide when the terminal gives it one column.
+        let clusters = self.mode_enabled(2027);
         unsafe {
             let r = ffi::ghostty_render_state_row_get(
                 self.rows_iter,
@@ -1163,6 +1227,9 @@ impl Vt {
                 if x >= cols {
                     break;
                 }
+                // Read before borrowing the cell: a gutter is the empty cell right
+                // after a wide glyph's lead.
+                let prev_wide = x > 0 && self.grid.cells[y as usize * cols + x - 1].wide;
                 let cell = &mut self.grid.cells[y as usize * cols + x];
 
                 let mut has_styling = false;
@@ -1243,6 +1310,32 @@ impl Vt {
                     }
                 }
 
+                // Measure the grapheme before invisibility clears the text: a hidden
+                // wide glyph still owns its two columns. A stack buffer avoids an
+                // allocation per visible cell, and clusters longer than it are rare
+                // enough that their truncated width is still the lead's width.
+                let mut width = 0u8;
+                if !cell.text.is_empty() {
+                    let mut cps = [0u32; 16];
+                    let mut len = 0;
+                    for ch in cell.text.chars() {
+                        if len == cps.len() {
+                            break;
+                        }
+                        cps[len] = ch as u32;
+                        len += 1;
+                    }
+                    if clusters {
+                        ffi::ghostty_unicode_grapheme_width(cps.as_ptr(), len, &mut width);
+                    } else {
+                        let sum: u16 = cps[..len]
+                            .iter()
+                            .map(|&cp| ffi::ghostty_unicode_codepoint_width(cp) as u16)
+                            .sum();
+                        width = sum.min(2) as u8;
+                    }
+                }
+
                 if flags & FLAG_INVISIBLE != 0 {
                     cell.text.clear();
                 }
@@ -1250,6 +1343,8 @@ impl Vt {
                 cell.bg = bg;
                 cell.flags = flags;
                 cell.selected = false;
+                cell.wide = width > 1;
+                cell.wide_tail = width == 0 && cell.text.is_empty() && prev_wide;
                 x += 1;
             }
         }
@@ -1257,6 +1352,13 @@ impl Vt {
 
     pub fn grid(&self) -> &Grid {
         &self.grid
+    }
+
+    /// Whether scrollback rows were trimmed since the last call. The terminal
+    /// does not expose stable row ids, so a selection spanning trimmed history
+    /// cannot be trusted afterwards.
+    pub fn take_eviction(&mut self) -> bool {
+        std::mem::take(&mut self.eviction_seen)
     }
 
     /// Scroll by `delta` rows: negative moves up into history, positive toward the
@@ -1304,11 +1406,13 @@ impl Vt {
     pub fn encode_key(&mut self, ev: &rune::KeyEvent, base: Option<char>) -> Vec<u8> {
         unsafe {
             let _ = ffi::ghostty_key_encoder_set_from_terminal(self.key_encoder, self.term);
-            let one: u8 = 1;
+            // GhosttyOptionAsAlt is a c_uint; passing a u8 pointer made
+            // libghostty read three bytes of adjacent stack and reject it.
+            let as_alt: ffi::GhosttyOptionAsAlt = ffi::GHOSTTY_OPTION_AS_ALT_TRUE;
             let _ = ffi::ghostty_key_encoder_set(
                 self.key_encoder,
                 ffi::GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
-                &one as *const _ as *const c_void,
+                &as_alt as *const _ as *const c_void,
             );
         }
         keys::encode(self, ev, base)
@@ -1628,5 +1732,121 @@ mod tests {
             "a cursor-only move still needs a repaint"
         );
         assert_eq!(vt.grid().cursor, Some((1, 0)));
+    }
+
+    #[test]
+    fn underline_flag_keeps_libghosttys_style_bits() {
+        assert_eq!(FLAG_UNDERLINE, 0x7 << 8);
+        // Single and double are both "underlined" for painting purposes, and
+        // the style bits never overlap the attribute bits.
+        assert_ne!(1u16 << 8 & FLAG_UNDERLINE, 0);
+        assert_eq!(2u16 << 8 & FLAG_UNDERLINE, 2 << 8);
+        assert_eq!(
+            FLAG_UNDERLINE & (FLAG_BOLD | FLAG_ITALIC | FLAG_FAINT | FLAG_BLINK),
+            0
+        );
+        assert_eq!(
+            FLAG_UNDERLINE & (FLAG_INVERSE | FLAG_INVISIBLE | FLAG_STRIKETHROUGH | FLAG_OVERLINE),
+            0
+        );
+    }
+
+    #[test]
+    fn a_cursor_on_a_wide_tail_covers_both_cells() {
+        let mut vt = Vt::new(20, 5, 8, 16);
+        vt.write("界".as_bytes());
+        assert!(vt.refresh(false));
+        assert_eq!(vt.grid().cursor, Some((2, 0)));
+        assert!(!vt.grid().cursor_wide_tail);
+
+        vt.write(b"\x1b[1D");
+        assert!(vt.refresh(false));
+        assert_eq!(vt.grid().cursor, Some((1, 0)));
+        assert!(vt.grid().cursor_wide_tail);
+    }
+
+    #[test]
+    fn a_wide_glyph_marks_its_lead_and_spacer() {
+        let mut vt = Vt::new(20, 5, 8, 16);
+        vt.write("界a".as_bytes());
+        assert!(vt.refresh(false));
+        let grid = vt.grid();
+        let lead = grid.cell(0, 0).expect("lead cell");
+        assert_eq!(lead.text, "界");
+        assert!(lead.wide);
+        assert!(!lead.wide_tail);
+        let spacer = grid.cell(1, 0).expect("spacer cell");
+        assert!(spacer.text.is_empty());
+        assert!(spacer.wide_tail);
+        assert!(!spacer.wide);
+        let narrow = grid.cell(2, 0).expect("narrow cell");
+        assert_eq!(narrow.text, "a");
+        assert!(!narrow.wide && !narrow.wide_tail);
+    }
+
+    #[test]
+    fn trimming_scrollback_reports_an_eviction() {
+        // Keep refreshing while output evicts rows from a full scrollback (the
+        // app refreshes every frame); an absolute content row must keep naming
+        // the same line, not whatever slid into its old slot.
+        let mut vt = Vt::new(80, 24, 8, 16);
+        vt.set_scrollback(Some(10_000));
+        for i in 0..100 {
+            vt.write(format!("line {i}\r\n").as_bytes());
+            vt.refresh(true);
+        }
+        // A fresh scrollback has trimmed nothing.
+        assert!(!vt.take_eviction(), "no eviction below the cap");
+        for i in 100..11_000 {
+            vt.write(format!("line {i}\r\n").as_bytes());
+            vt.refresh(true);
+        }
+        assert!(vt.take_eviction(), "trimming must be reported");
+        assert!(!vt.take_eviction(), "the report is consumed once");
+    }
+
+    #[test]
+    fn variation_selectors_follow_grapheme_clustering() {
+        let mut vt = Vt::new(10, 3, 8, 16);
+        // With clustering off, the heart and its variation selector are laid
+        // out as separate codepoints: one narrow cell, no spacer.
+        vt.write(b"\x1b[?2027l\x1b[1;1H");
+        vt.write("❤️".as_bytes());
+        vt.refresh(true);
+        assert!(
+            !vt.grid().cell(0, 0).unwrap().wide,
+            "mode 2027 off: one column"
+        );
+        assert!(!vt.grid().cell(1, 0).unwrap().wide_tail);
+
+        // With clustering on, they form one wide cluster.
+        vt.write(b"\x1b[?2027h\x1b[2;1H");
+        vt.write("❤️".as_bytes());
+        vt.refresh(true);
+        assert!(
+            vt.grid().cell(0, 1).unwrap().wide,
+            "mode 2027 on: two columns"
+        );
+        assert!(vt.grid().cell(1, 1).unwrap().wide_tail);
+    }
+
+    #[test]
+    fn the_grid_offset_matches_the_scrollbar() {
+        let mut vt = Vt::new(20, 5, 8, 16);
+        vt.set_scrollback(Some(500));
+        for i in 0..30 {
+            vt.write(format!("line {i}\r\n").as_bytes());
+        }
+        vt.refresh(true);
+        assert_eq!(
+            vt.grid().offset,
+            vt.evicted + vt.scrollbar().unwrap().offset,
+            "no eviction below the cap"
+        );
+        vt.scroll(-5);
+        assert_eq!(
+            vt.grid().offset,
+            vt.evicted + vt.scrollbar().unwrap().offset
+        );
     }
 }

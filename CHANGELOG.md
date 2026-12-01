@@ -44,6 +44,36 @@ All notable changes to Sash are recorded here. The format follows
   off to the running instance instead of starting another.
 - The bash integration reports command end and exit status once per command and
   no longer counts a blank Enter as a command.
+- App chords keep working while a dialog or field has the keyboard: `⌘Q`, `⌘W`,
+  `⌘T` and the other commands no longer go dead in find, the palette, rename, the
+  tab menu or a settings field. `⌘W` closes Settings itself. The welcome card
+  forwards only quit, hide, settings and font size, so its first-run tab cannot
+  be destroyed by a chord.
+- A close, rename or tab-menu prompt now follows the tab it was opened for when
+  another tab or pane closes, instead of acting on whatever slid into that
+  index; dragging a tab remaps them too.
+- Session restore keeps up to 64 tabs and 32 panes instead of silently dropping
+  everything past 12 tabs and 8 panes, and logs when a pathological session is
+  clipped.
+- Option-as-Meta sends the physical key's base character (`ESC b` for Option+B,
+  with US-layout Shift forms for Option+Shift) instead of macOS's composed glyph
+  (`ESC ∫`); the encoder option was also being set with the wrong value width.
+- Italic, underline (including double), strikethrough, overline and blinking text
+  are now painted, and block and underline carets cover both cells of a wide
+  glyph instead of sitting half a cell off.
+- A mouse selection stays on its text when output scrolls the viewport, copying
+  the visible part rather than whatever moved into the old rows, and wide glyphs
+  (CJK, emoji) select as one word; a drag across a wide glyph covers the whole
+  glyph, and trimming the scrollback drops the active selection instead of
+  rebinding it to newer text.
+- A multiline paste confirmation now pastes into the pane it was raised over,
+  not whichever tab is active when Return is pressed.
+- Dragging a tab to a new position keeps close/rename/tab-menu prompts and a
+  pending paste pointing at the same tab; Duplicate Tab acts on the tab the menu
+  was opened on.
+- The Settings page reflows at narrow panel widths instead of overlapping its
+  labels and clipping controls; it stacks each label above its control below
+  460 pt.
 
 ### Changed
 

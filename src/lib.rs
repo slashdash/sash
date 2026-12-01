@@ -51,6 +51,9 @@ static WINDOW: OnceLock<WindowHandle> = OnceLock::new();
 /// Whether the visual bell was ringing on the last poll, so the frame that sees it
 /// expire still reports a change and clears the ringing tab fill.
 static BELL_RINGING: AtomicBool = AtomicBool::new(false);
+/// Whether blinking text was in its visible phase on the last poll, so a frame
+/// is painted on the poll where the phase flips and not on every wake.
+static BLINK_ON: AtomicBool = AtomicBool::new(false);
 
 /// The live panel, if its native window has been created.
 pub fn window() -> Option<&'static WindowHandle> {
@@ -86,6 +89,12 @@ fn bell_toggled(ringing: bool, last: &AtomicBool) -> bool {
     last.swap(ringing, Ordering::Relaxed) != ringing
 }
 
+/// Report a change on the poll where blinking text enters or leaves its visible
+/// phase, so the glyphs are painted or cleared instead of holding the last frame.
+fn blink_toggled(on: bool, last: &AtomicBool) -> bool {
+    last.swap(on, Ordering::Relaxed) != on
+}
+
 fn poll(s: &mut Sash, seconds: f64, tx: &mut Tx) -> bool {
     s.now = seconds;
     let mut changed = false;
@@ -118,6 +127,13 @@ fn poll(s: &mut Sash, seconds: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(100));
     }
     changed |= bell_toggled(ringing, &BELL_RINGING);
+    // Blinking text is clock-driven too: wake while any visible cell blinks, and
+    // repaint on the poll that flips the phase. Nothing blinking means no wakes.
+    let blinking = s.has_blink();
+    if blinking {
+        tx.wake_after(std::time::Duration::from_millis(100));
+    }
+    changed |= blink_toggled(blinking && s.blink_on(), &BLINK_ON);
     changed |= s.sync_find();
     changed |= s.sync_rename();
     // An incremental scrollback search keeps ticking until it has caught up.

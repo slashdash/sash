@@ -68,7 +68,8 @@ Rune draws the frame; libghostty-vt owns every byte of terminal state.
 ### Terminal
 
 - A pty per pane running `$SHELL -l` (or `shell` from the config), 256-colour
-  palette, bold/faint/inverse, block/bar/underline cursor, bracketed paste,
+  palette, bold/faint/inverse/italic, underline/strikethrough/overline and
+  blinking text, block/bar/underline cursor, bracketed paste,
   mouse reporting, input-method preedit, and the Kitty keyboard protocol.
 - Block elements and box-drawing characters are drawn as rectangles on the cell
   grid, so logos, progress bars and frames tile without seams.
@@ -187,7 +188,7 @@ resolved against the caller's directory before it is sent.
 | `⌘D` / `⌘⇧D` | Split right / down |
 | `⌘⇧Return` | Zoom the focused pane |
 | `⌘[` / `⌘]` | Focus previous / next pane |
-| `⌘W` | Close pane |
+| `⌘W` | Close pane (closes Settings when it is open) |
 | `⌘⇧M` | Maximize or restore the panel |
 | `⌘C` / `⌘A` / `⌘V` | Copy / select all / paste |
 | `⌘↑` `⌘↓` | Scroll a page |

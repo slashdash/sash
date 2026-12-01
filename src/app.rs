@@ -25,8 +25,9 @@ use crate::selection::{CellPos, Kind, Selection, line_at, word_at};
 use crate::split::{Boundary, Dir, GAP, Rect, Tree};
 use crate::term::pty::{Pty, Waker};
 use crate::term::{
-    ACCENT, CursorStyle, DEFAULT_BG, DEFAULT_FG, ERROR, FLAG_BOLD, FLAG_FAINT, Progress,
-    ProgressState, Rgb, Vt,
+    ACCENT, CursorStyle, DEFAULT_BG, DEFAULT_FG, ERROR, FLAG_BLINK, FLAG_BOLD, FLAG_FAINT,
+    FLAG_ITALIC, FLAG_OVERLINE, FLAG_STRIKETHROUGH, FLAG_UNDERLINE, Progress, ProgressState, Rgb,
+    Vt,
 };
 use crate::textops::{
     WheelAccumulator, link_at, needs_paste_confirmation, paste_bytes, shell_quote,
@@ -375,7 +376,15 @@ impl Tab {
         waker: &Waker,
         session: &SessionTab,
     ) -> Self {
-        const MAX_PANES: usize = 8;
+        // A hand-edited session file must not spawn an unbounded number of
+        // shells, but the old limit of 8 silently truncated real split layouts.
+        const MAX_PANES: usize = 32;
+        if session.panes.len() > MAX_PANES {
+            eprintln!(
+                "sash: restoring {MAX_PANES} of {} panes in one tab",
+                session.panes.len()
+            );
+        }
         let cwds: Vec<Option<PathBuf>> = if session.panes.is_empty() {
             vec![session.cwd.clone()]
         } else {
@@ -510,8 +519,6 @@ pub struct Sash {
     pub selection: Option<Selection>,
     /// Pixel wheel travel not yet turned into whole rows.
     pub wheel: WheelAccumulator,
-    /// Text waiting for the paste confirmation.
-    pub pending_paste: Option<String>,
     /// Modifiers held right now, for ⌘-click links.
     pub mods: Mods,
     /// Whether the panel currently holds the keyboard.
@@ -537,6 +544,9 @@ pub struct Sash {
     pub pending_close: Option<CloseTarget>,
     /// The quit waiting on the same confirmation.
     pub pending_quit: bool,
+    /// A multiline paste waiting on confirmation, anchored to the pane it was
+    /// raised over so switching tabs cannot redirect it.
+    pub pending_paste: Option<PendingPaste>,
     /// The input method's marked text, drawn at the caret until it commits.
     pub preedit: Option<String>,
     /// The panel height when a bottom-edge drag began.
@@ -652,6 +662,13 @@ pub struct TabMenu {
     pub y: f32,
 }
 
+/// A multiline paste and the pane it was raised over.
+pub struct PendingPaste {
+    pub text: String,
+    pub tab: usize,
+    pub pane: usize,
+}
+
 /// What a close confirmation will close once the user agrees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseTarget {
@@ -741,16 +758,30 @@ impl Sash {
         } else {
             Session::default()
         };
+        // As with panes, cap only what a corrupted file could ask for; 64 tabs
+        // is far beyond normal use, and the old 12 dropped a real session.
+        const MAX_TABS: usize = 64;
+        if session.tabs.len() > MAX_TABS {
+            eprintln!(
+                "sash: restoring {MAX_TABS} of {} saved tabs",
+                session.tabs.len()
+            );
+        }
         let mut tabs: Vec<Tab> = session
             .tabs
             .iter()
-            .take(12)
+            .take(MAX_TABS)
             .map(|tab| Tab::restore(&cfg, screen, metrics, demo, &waker, tab))
             .collect();
         if tabs.is_empty() {
             tabs.push(Tab::new(&cfg, screen, metrics, demo, &waker, None));
         }
         let active = session.active.min(tabs.len().saturating_sub(1));
+        let pending_paste = pending_paste.map(|text| PendingPaste {
+            text,
+            tab: active,
+            pane: tabs.get(active).map_or(0, |tab| tab.focus),
+        });
         let shell_edit = TextEdit::new(cfg.shell.clone().unwrap_or_default());
         let font_edit = TextEdit::new(cfg.font_family.clone().unwrap_or_default());
         let font_name = cfg
@@ -938,8 +969,76 @@ impl Sash {
             self.preedit = None;
             self.wheel.reset();
         }
+        self.pane_removed(tab_index, pane_index);
         self.relayout();
         self.save_session();
+    }
+
+    /// Keep a prompt anchored to the pane it was opened for when another pane
+    /// closes underneath it; the prompt for the pane that closed is cancelled.
+    fn pane_removed(&mut self, tab: usize, pane: usize) {
+        if let Some(CloseTarget::Pane {
+            tab: target_tab,
+            pane: target_pane,
+        }) = self.pending_close
+            && target_tab == tab
+        {
+            self.pending_close =
+                shift_index(target_pane, pane).map(|pane| CloseTarget::Pane { tab, pane });
+        }
+        if let Some(pending) = &mut self.pending_paste
+            && pending.tab == tab
+        {
+            match shift_index(pending.pane, pane) {
+                Some(index) => pending.pane = index,
+                None => self.pending_paste = None,
+            }
+        }
+    }
+
+    /// Keep prompts and the tab context menu anchored to the same tab after one
+    /// closes; anything naming the closed tab is cancelled, later indices shift.
+    fn tab_removed(&mut self, removed: usize) {
+        self.pending_close = self.pending_close.and_then(|target| match target {
+            CloseTarget::Tab(tab) => shift_index(tab, removed).map(CloseTarget::Tab),
+            CloseTarget::Pane { tab, pane } => {
+                shift_index(tab, removed).map(|tab| CloseTarget::Pane { tab, pane })
+            }
+        });
+        self.tab_menu = self
+            .tab_menu
+            .and_then(|menu| shift_index(menu.tab, removed).map(|tab| TabMenu { tab, ..menu }));
+        if let Some(rename) = &mut self.rename {
+            match shift_index(rename.tab, removed) {
+                Some(tab) => rename.tab = tab,
+                None => self.rename = None,
+            }
+        }
+        self.pending_paste = self.pending_paste.take().and_then(|pending| {
+            shift_index(pending.tab, removed).map(|tab| PendingPaste { tab, ..pending })
+        });
+    }
+
+    /// Keep prompts, the tab menu and a pending paste anchored when a tab is
+    /// dragged to a new position (indices between old and new shift one step).
+    fn tabs_moved(&mut self, from: usize, to: usize) {
+        let remap = |index: usize| after_move(index, from, to);
+        self.pending_close = self.pending_close.map(|target| match target {
+            CloseTarget::Tab(tab) => CloseTarget::Tab(remap(tab)),
+            CloseTarget::Pane { tab, pane } => CloseTarget::Pane {
+                tab: remap(tab),
+                pane,
+            },
+        });
+        if let Some(menu) = &mut self.tab_menu {
+            menu.tab = remap(menu.tab);
+        }
+        if let Some(rename) = &mut self.rename {
+            rename.tab = remap(rename.tab);
+        }
+        if let Some(pending) = &mut self.pending_paste {
+            pending.tab = remap(pending.tab);
+        }
     }
 
     pub fn request_close_pane(&mut self, tab_index: usize, pane_index: usize) {
@@ -1037,7 +1136,9 @@ impl Sash {
         }
         Some(CellPos {
             x: col as u16,
-            y: row as u16,
+            y: self
+                .active_tab()
+                .map_or(row, |tab| tab.vt.grid().content_y(row as u16)),
         })
     }
 
@@ -1078,13 +1179,14 @@ impl Sash {
     /// The URL printed in the cell under the pointer, for ⌘-click.
     pub fn link_at(&self, at: CellPos) -> Option<String> {
         let tab = self.active_tab()?;
-        if let Some(url) = tab.vt.hyperlink_at(at.x, at.y) {
+        let grid = tab.vt.grid();
+        let y = grid.viewport_y(at.y)?;
+        if let Some(url) = tab.vt.hyperlink_at(at.x, y) {
             return Some(url);
         }
-        let grid = tab.vt.grid();
         let mut row = String::with_capacity(grid.cols as usize);
         for x in 0..grid.cols {
-            match grid.cell(x, at.y) {
+            match grid.cell(x, y) {
                 Some(cell) if !cell.text.is_empty() => row.push_str(&cell.text),
                 _ => row.push(' '),
             }
@@ -1998,7 +2100,7 @@ impl Sash {
         self.spawn_tab(cwd);
     }
 
-    /// ⌘D: a tab in the active shell's live directory.
+    /// ⌘⇧T: a tab in the active shell's live directory.
     pub fn duplicate_tab(&mut self) {
         let cwd = self.active_tab().and_then(|tab| tab.current_dir());
         self.spawn_tab(cwd);
@@ -2006,6 +2108,13 @@ impl Sash {
 
     fn spawn_tab(&mut self, cwd: Option<PathBuf>) {
         self.spawn_tab_with(cwd, None);
+    }
+
+    /// Duplicate the tab the menu was opened on, not whichever tab happens to
+    /// be active by the time the item is pressed.
+    fn duplicate_tab_at(&mut self, index: usize) {
+        let cwd = self.tabs.get(index).and_then(Tab::current_dir);
+        self.spawn_tab(cwd);
     }
 
     /// Open a tab and, for `sash run`, queue text for the shell's first prompt.
@@ -2148,8 +2257,8 @@ impl Sash {
             return;
         }
         self.tabs.remove(index);
+        self.tab_removed(index);
         self.selection = None;
-        self.pending_paste = None;
         self.wheel.reset();
         if self.find.open {
             self.find.needle.clear();
@@ -2280,6 +2389,7 @@ impl Sash {
             return;
         }
         let to = to.min(self.tabs.len() - 1);
+        self.tabs_moved(from, to);
         let tab = self.tabs.remove(from);
         let mut active = self.active;
         if from == active {
@@ -2554,6 +2664,9 @@ impl Sash {
         // borrow of `self.tabs` ends, highest indices first so removals do not
         // shift the pair still waiting.
         let mut exited = Vec::new();
+        // A selection names content rows; if the active tab's scrollback is
+        // trimmed, those rows no longer reliably name the same text.
+        let mut selection_evicted = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let active_tab = visible && index == active;
             for (pane_index, pane) in tab.panes.iter_mut().enumerate() {
@@ -2638,6 +2751,12 @@ impl Sash {
                 if pane.vt.refresh(false) {
                     changed = true;
                 }
+                if pane.vt.take_eviction() {
+                    changed = true;
+                    if index == active {
+                        selection_evicted = true;
+                    }
+                }
                 if pane.vt.title() != pane.last_title {
                     pane.last_title = pane.vt.title().to_string();
                     changed = true;
@@ -2646,6 +2765,9 @@ impl Sash {
         }
         for (tab_index, pane_index) in exited.into_iter().rev() {
             self.close_exited_pane(tab_index, pane_index);
+        }
+        if selection_evicted {
+            self.selection = None;
         }
         if ring_audible && now - self.last_bell >= 0.12 {
             self.last_bell = now;
@@ -2727,10 +2849,11 @@ impl Sash {
         if grid.cols == 0 || grid.rows == 0 {
             return;
         }
-        let mut selection = Selection::new(CellPos { x: 0, y: 0 }, Kind::Cells);
+        let base = u32::try_from(grid.offset).unwrap_or(u32::MAX);
+        let mut selection = Selection::new(CellPos { x: 0, y: base }, Kind::Cells);
         selection.extend(CellPos {
             x: grid.cols - 1,
-            y: grid.rows - 1,
+            y: base.saturating_add(grid.rows as u32 - 1),
         });
         self.selection = Some(selection);
     }
@@ -2752,22 +2875,23 @@ impl Sash {
                 .map(|path| shell_quote(&path.to_string_lossy()))
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.deliver_paste(text);
+            self.deliver_paste_here(text);
             return;
         }
         let Ok(text) = clipboard.get_text() else {
             return;
         };
         if self.cfg.confirm_multiline_paste && needs_paste_confirmation(&text) {
-            self.pending_paste = Some(text);
+            let (tab, pane) = (self.active, self.active_tab().map_or(0, |tab| tab.focus));
+            self.pending_paste = Some(PendingPaste { text, tab, pane });
             return;
         }
-        self.deliver_paste(text);
+        self.deliver_paste_here(text);
     }
 
     pub fn confirm_paste(&mut self) {
-        if let Some(text) = self.pending_paste.take() {
-            self.deliver_paste(text);
+        if let Some(pending) = self.pending_paste.take() {
+            self.deliver_paste(pending);
         }
     }
 
@@ -2775,16 +2899,26 @@ impl Sash {
         self.pending_paste = None;
     }
 
-    fn deliver_paste(&mut self, text: String) {
-        let Some(tab) = self.active_tab_mut() else {
+    /// Paste into the pane that asked for confirmation, even if the user has
+    /// switched tabs since; the request dies with that pane.
+    fn deliver_paste(&mut self, pending: PendingPaste) {
+        let Some(tab) = self.tabs.get_mut(pending.tab) else {
             return;
         };
-        let bytes = paste_bytes(&text, tab.vt.bracketed_paste());
-        if let Some(pty) = tab.pty.as_mut() {
+        let Some(pane) = tab.panes.get_mut(pending.pane) else {
+            return;
+        };
+        let bytes = paste_bytes(&pending.text, pane.vt.bracketed_paste());
+        if let Some(pty) = pane.pty.as_mut() {
             pty.write(&bytes);
         }
-        tab.vt.scroll_to_bottom();
+        pane.vt.scroll_to_bottom();
         self.selection = None;
+    }
+
+    fn deliver_paste_here(&mut self, text: String) {
+        let (tab, pane) = (self.active, self.active_tab().map_or(0, |tab| tab.focus));
+        self.deliver_paste(PendingPaste { text, tab, pane });
     }
 
     /// Scroll by `rows`, positive toward older output.
@@ -2804,100 +2938,46 @@ impl Sash {
         ev.mods.cmd || ev.mods.logo
     }
 
-    /// Route one key: settings capture, app chords, then the terminal's encoder.
-    pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) {
-        if self.welcome {
-            if matches!(ev.key, Key::Escape | Key::Enter) {
-                self.dismiss_welcome();
-            }
-            return;
-        }
-        if self.settings.capturing {
-            match ev.key {
-                Key::Escape if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => {
-                    self.cancel_capture()
-                }
-                Key::Modifier { .. } => {}
-                _ => self.capture_key(ev, tx),
-            }
-            return;
-        }
-        // The paste confirmation is modal for text keys, but app chords still work.
-        if self.pending_paste.is_some() {
-            match ev.key {
-                Key::Enter => {
-                    self.confirm_paste();
-                    return;
-                }
-                Key::Escape => {
-                    self.cancel_paste();
-                    return;
-                }
-                Key::Command(_) => {}
-                _ => return,
-            }
-        }
-        if self.pending_close.is_some() || self.pending_quit {
-            match ev.key {
-                Key::Enter => self.confirm_pending(),
-                Key::Escape => self.cancel_pending(),
-                _ => {}
-            }
-            return;
-        }
-        if self.tab_menu.is_some() {
-            if ev.key == Key::Escape {
-                self.tab_menu = None;
-            }
-            return;
-        }
-        if self.rename.is_some() {
-            if ev.key == Key::Escape {
-                self.cancel_rename();
-            }
-            return;
-        }
-        if self.palette.open {
-            if ev.key == Key::Command('p') || ev.key == Key::Escape {
-                self.close_palette();
-            }
-            return;
-        }
-        // A focused settings field owns editing keys; a paste here must not fall
-        // through to the terminal behind the settings page.
-        if self.settings.open && (self.shell_edit.focused || self.font_edit.focused) {
-            if ev.key == Key::Escape {
-                self.close_settings();
-            }
-            return;
-        }
-        if self.find.open {
-            if ev.key == Key::Command('f') {
-                self.close_find();
-                return;
-            }
-            if self.find.edit.focused {
-                match ev.key {
-                    Key::Command('g') => self.find_next(!ev.mods.shift),
-                    Key::Command(',') => {
-                        self.close_find();
-                        self.toggle_settings();
-                    }
-                    // The focused field handles Escape (blur), Return and typing
-                    // itself in `find_bar`; only app chords reach this far.
-                    _ => {}
-                }
-                return;
-            }
+    /// Whether the key belongs to the app even when a dialog has the keyboard.
+    /// Ctrl+Tab cycles tabs; Cmd is always the app's.
+    fn is_app_key(ev: &KeyEvent) -> bool {
+        Self::is_app_chord(ev) || (ev.mods.ctrl && ev.key == Key::Tab)
+    }
+
+    /// Chords a focused text field would otherwise swallow, but the app owns:
+    /// zoom (`⌘⇧Return`) and page scrolling (`⌘↑`/`⌘↓`/`⌘Home`/`⌘End`).
+    /// `⌘A/C/V/Z` stay with the field's editor.
+    fn is_editor_chord(ev: &KeyEvent) -> bool {
+        Self::is_app_chord(ev)
+            && matches!(
+                ev.key,
+                Key::Enter | Key::Up | Key::Down | Key::Home | Key::End
+            )
+    }
+
+    /// On the first-run card, run only chords that cannot destroy the tab or
+    /// pane sitting behind it: quit, hide, settings and font size.
+    fn welcome_chord(ev: &KeyEvent) -> bool {
+        matches!(ev.key, Key::Command('q' | 'h' | ',' | '+' | '=' | '-'))
+    }
+
+    /// Run an app-owned chord. Returns true for every Cmd chord and for
+    /// Ctrl+Tab, matched or not, because none of them may reach the pty.
+    fn command(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if !(Self::is_app_chord(ev) || (ev.mods.ctrl && ev.key == Key::Tab)) {
+            return false;
         }
         if ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt && ev.key == Key::Enter {
             self.toggle_zoom();
-            return;
+            return true;
         }
         if let Key::Command(c) = ev.key {
             match c {
                 ',' => self.toggle_settings(),
                 'f' => self.open_find(),
+                // The settings page's Done button has a keyboard equivalent;
+                // closing the pane behind it would be a surprise.
+                'w' if self.settings.open && !ev.mods.shift => self.close_settings(),
                 't' => {
                     if ev.mods.shift {
                         self.duplicate_tab();
@@ -2943,7 +3023,7 @@ impl Sash {
                 }
                 _ => {}
             }
-            return;
+            return true;
         }
         if ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt {
             match ev.key {
@@ -2952,14 +3032,14 @@ impl Sash {
                         tab.vt.scroll_prompts(-1);
                     }
                     self.selection = None;
-                    return;
+                    return true;
                 }
                 Key::Down => {
                     if let Some(tab) = self.active_tab_mut() {
                         tab.vt.scroll_prompts(1);
                     }
                     self.selection = None;
-                    return;
+                    return true;
                 }
                 _ => {}
             }
@@ -2967,32 +3047,144 @@ impl Sash {
         if ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
             let page = (self.metrics().rows as i32 - 1).max(1);
             match ev.key {
-                Key::Up | Key::PageUp => {
-                    self.scroll_by(page);
-                    return;
-                }
-                Key::Down | Key::PageDown => {
-                    self.scroll_by(-page);
-                    return;
-                }
+                Key::Up | Key::PageUp => self.scroll_by(page),
+                Key::Down | Key::PageDown => self.scroll_by(-page),
                 Key::Home => {
                     if let Some(tab) = self.active_tab_mut() {
                         tab.vt.scroll_to_top();
                     }
                     self.selection = None;
-                    return;
                 }
                 Key::End => {
                     if let Some(tab) = self.active_tab_mut() {
                         tab.vt.scroll_to_bottom();
                     }
-                    return;
                 }
                 _ => {}
             }
         }
         if ev.mods.ctrl && ev.key == Key::Tab {
             self.cycle(if ev.mods.shift { -1 } else { 1 });
+        }
+        true
+    }
+
+    /// Route one key: settings capture, modal dialogs, app chords, then the
+    /// terminal's encoder. A dialog owns text keys, but command chords still
+    /// work while one is open: quit, tab and pane commands must never go dead.
+    pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) {
+        if self.welcome {
+            if matches!(ev.key, Key::Escape | Key::Enter) {
+                self.dismiss_welcome();
+            } else if Self::is_app_chord(ev) && Self::welcome_chord(ev) {
+                self.command(ev, tx);
+            }
+            return;
+        }
+        if self.settings.capturing {
+            match ev.key {
+                Key::Escape if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => {
+                    self.cancel_capture()
+                }
+                Key::Modifier { .. } => {}
+                _ => self.capture_key(ev, tx),
+            }
+            return;
+        }
+        // The paste confirmation is modal for text keys, but app chords still work.
+        if self.pending_paste.is_some() {
+            match ev.key {
+                Key::Enter => {
+                    self.confirm_paste();
+                    return;
+                }
+                Key::Escape => {
+                    self.cancel_paste();
+                    return;
+                }
+                _ if Self::is_app_key(ev) => {
+                    self.command(ev, tx);
+                    return;
+                }
+                _ => return,
+            }
+        }
+        if self.pending_close.is_some() || self.pending_quit {
+            match ev.key {
+                Key::Enter => self.confirm_pending(),
+                Key::Escape => self.cancel_pending(),
+                _ if Self::is_app_key(ev) => {
+                    self.command(ev, tx);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.tab_menu.is_some() {
+            match ev.key {
+                Key::Escape => self.tab_menu = None,
+                _ if Self::is_app_key(ev) => {
+                    self.command(ev, tx);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.rename.is_some() {
+            match ev.key {
+                Key::Escape => self.cancel_rename(),
+                _ if Self::is_app_key(ev) => {
+                    self.command(ev, tx);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.palette.open {
+            match ev.key {
+                Key::Command('p') | Key::Escape => self.close_palette(),
+                _ if Self::is_app_key(ev) => {
+                    self.command(ev, tx);
+                }
+                _ => {}
+            }
+            return;
+        }
+        // A focused settings field owns editing keys; a paste here must not fall
+        // through to the terminal behind the settings page.
+        if self.settings.open && (self.shell_edit.focused || self.font_edit.focused) {
+            match ev.key {
+                Key::Escape => self.close_settings(),
+                _ if Self::is_app_key(ev) => {
+                    self.command(ev, tx);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.find.open {
+            if ev.key == Key::Command('f') {
+                self.close_find();
+                return;
+            }
+            if self.find.edit.focused {
+                match ev.key {
+                    Key::Command('g') => self.find_next(!ev.mods.shift),
+                    Key::Command(',') => {
+                        self.close_find();
+                        self.toggle_settings();
+                    }
+                    // The focused field handles Escape (blur), Return and typing
+                    // itself in `find_bar`; only app chords reach this far.
+                    _ if Self::is_app_key(ev) => {
+                        self.command(ev, tx);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+        }
+        if self.command(ev, tx) {
             return;
         }
         if self.settings.open {
@@ -3021,6 +3213,29 @@ impl Sash {
             tab.vt.scroll_to_bottom();
             self.selection = None;
         }
+    }
+}
+
+/// Where an index points after the element at `from` moves to `to`.
+fn after_move(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < to && index > from && index <= to {
+        index - 1
+    } else if to < from && index >= to && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
+/// Where an index points after `removed` leaves the list: none when it was the
+/// removed element, one lower when it followed it.
+fn shift_index(index: usize, removed: usize) -> Option<usize> {
+    match index.cmp(&removed) {
+        std::cmp::Ordering::Less => Some(index),
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Greater => Some(index - 1),
     }
 }
 
@@ -3671,10 +3886,45 @@ fn pin_glyph(color: Color) -> El {
         .child(el().w(8.0).h(1.5).radius(0.75).fill(color))
 }
 
+/// Below this panel width the settings cards stack each label above its control
+/// instead of laying them out side by side.
+const SETTINGS_STACK_W: f32 = 460.0;
+const SETTINGS_PAD: f32 = 16.0;
+const SETTINGS_PAD_NARROW: f32 = 8.0;
+const SETTINGS_ROW_PAD: f32 = 14.0;
+/// Below this panel width the two shortcut columns are too narrow for their
+/// longest labels ("Rename, colour, pin"), so they stack instead.
+const SHORTCUT_COLUMNS_W: f32 = 560.0;
+const SETTINGS_ROW_PAD_NARROW: f32 = 10.0;
+
+fn settings_narrow(s: &Sash) -> bool {
+    s.width < SETTINGS_STACK_W
+}
+
+fn settings_row_pad(s: &Sash) -> f32 {
+    if settings_narrow(s) {
+        SETTINGS_ROW_PAD_NARROW
+    } else {
+        SETTINGS_ROW_PAD
+    }
+}
+
+/// The width inside a settings card at the current panel width, minus the
+/// card border and the row padding.
+fn settings_control_width(s: &Sash) -> f32 {
+    let page = if settings_narrow(s) {
+        SETTINGS_PAD_NARROW
+    } else {
+        SETTINGS_PAD
+    };
+    (s.width - page * 2.0 - settings_row_pad(s) * 2.0 - 2.0).max(120.0)
+}
+
 fn settings_page(s: &Sash) -> El {
     let t = s.theme();
     let accent = srgb(ACCENT, 1.0);
     let hair = Color::WHITE.alpha(0.08);
+    let narrow = settings_narrow(s);
     let full = s.max_panel_height().max(120.0);
     let current = s
         .settings
@@ -3831,7 +4081,13 @@ fn settings_page(s: &Sash) -> El {
                 .radius(6.0)
                 .fill(Color::WHITE.alpha(0.07))
                 .border(1.0, Color::WHITE.alpha(0.12))
-                .on_input_key(|s: &mut Sash, ev: &KeyEvent, _tx: &mut Tx| {
+                .on_input_key(|s: &mut Sash, ev: &KeyEvent, tx: &mut Tx| {
+                    // Rune's editor eats some chords before the app sees them;
+                    // hand the app's own keys back explicitly.
+                    if Sash::is_editor_chord(ev) {
+                        s.command(ev, tx);
+                        return true;
+                    }
                     if ev.key == Key::Enter {
                         s.commit_font_edit();
                         true
@@ -3966,13 +4222,17 @@ fn settings_page(s: &Sash) -> El {
         ))
         .child(separator("sep-restore", hair))
         .child(
+            // The full sentence is wider than the 680 pt card, so it always
+            // wraps; a fixed-height one-line row clipped it below 1800 pt.
             row()
                 .key("tabs-hint")
-                .h(52.0)
-                .px(14.0)
-                .center_y()
+                .w_full()
+                .px(settings_row_pad(s))
+                .py(10.0)
                 .child(
                     text("Right-click to rename, colour, or pin. A pinned tab keeps the strip visible and ignores Close Tab.")
+                        .w_full()
+                        .wrap()
                         .font(s.small_style(400.0, 11.0))
                         .color(t.text_secondary.alpha(0.65)),
                 ),
@@ -4009,6 +4269,8 @@ fn settings_page(s: &Sash) -> El {
     }
     cards = cards.child(
         text(note.unwrap_or_default())
+            .w_full()
+            .wrap()
             .font(s.small_style(400.0, 11.0))
             .color(note_color),
     );
@@ -4017,7 +4279,7 @@ fn settings_page(s: &Sash) -> El {
         .key("settings-tabs")
         .w_full()
         .h(26.0)
-        .gap(3.0)
+        .gap(if narrow { 2.0 } else { 3.0 })
         .center_y();
     for tab in SettingsTab::ALL {
         tabs = tabs.child(settings_tab_button(s, tab));
@@ -4029,7 +4291,11 @@ fn settings_page(s: &Sash) -> El {
         .grow(1.0)
         .min_h(0.0)
         .items_center()
-        .px(16.0)
+        .px(if narrow {
+            SETTINGS_PAD_NARROW
+        } else {
+            SETTINGS_PAD
+        })
         .py(10.0)
         .child(
             col()
@@ -4045,7 +4311,7 @@ fn settings_page(s: &Sash) -> El {
                         .w_full()
                         .h(26.0)
                         .center_y()
-                        .gap(8.0)
+                        .gap(if narrow { 6.0 } else { 8.0 })
                         .child(
                             text("Settings")
                                 .font(s.small_style(600.0, 15.0))
@@ -4054,6 +4320,7 @@ fn settings_page(s: &Sash) -> El {
                         .child(spacer())
                         .child(
                             text(crate::version_label())
+                                .truncate()
                                 .font(s.small_style(400.0, 10.0))
                                 .color(t.text_secondary.alpha(0.45)),
                         )
@@ -4088,7 +4355,7 @@ fn settings_tab_button(s: &Sash, tab: SettingsTab) -> El {
     let active = s.settings.tab == tab;
     el().key(format!("settings-tab-{}", tab.key()))
         .h(26.0)
-        .px(12.0)
+        .px(if settings_narrow(s) { 8.0 } else { 12.0 })
         .radius(7.0)
         .center()
         .fill(if active {
@@ -4144,11 +4411,19 @@ fn shortcuts_card(s: &Sash) -> El {
                     .child(
                         el().w(96.0).child(
                             text(*keys)
+                                .truncate()
                                 .font(s.small_style(500.0, 10.5))
                                 .color(t.text_secondary),
                         ),
                     )
-                    .child(text(*label).font(s.small_style(400.0, 11.0)).color(t.text)),
+                    .child(
+                        text(*label)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(s.small_style(400.0, 11.0))
+                            .color(t.text),
+                    ),
             );
         }
         col
@@ -4156,7 +4431,7 @@ fn shortcuts_card(s: &Sash) -> El {
     col()
         .key("settings-keys-card")
         .w_full()
-        .px(14.0)
+        .px(settings_row_pad(s))
         .py(10.0)
         .gap(8.0)
         .radius(10.0)
@@ -4167,29 +4442,47 @@ fn shortcuts_card(s: &Sash) -> El {
                 .font(s.small_style(600.0, 12.0))
                 .color(t.text),
         )
-        .child(
+        .child(if s.width < SHORTCUT_COLUMNS_W {
+            // Side by side only when each half fits the longest label; below
+            // that the two columns clip at the card edge.
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(column(&left))
+                .child(column(&right))
+        } else {
             row()
                 .w_full()
                 .gap(24.0)
                 .child(column(&left))
-                .child(column(&right)),
-        )
+                .child(column(&right))
+        })
 }
 
 fn setting_row(s: &Sash, key: &str, label: &str, control: El) -> El {
     let t = s.theme();
-    row()
-        .key(key)
-        .h(46.0)
-        .px(14.0)
-        .center_y()
-        .justify_between()
-        .child(
-            text(label.to_string())
-                .font(s.small_style(400.0, 13.0))
-                .color(t.text),
-        )
-        .child(control)
+    let label = text(label.to_string())
+        .font(s.small_style(400.0, 13.0))
+        .color(t.text);
+    if settings_narrow(s) {
+        col()
+            .key(key)
+            .w_full()
+            .px(settings_row_pad(s))
+            .py(8.0)
+            .gap(6.0)
+            .child(label)
+            .child(control.w_full().min_w(0.0))
+    } else {
+        row()
+            .key(key)
+            .h(46.0)
+            .px(SETTINGS_ROW_PAD)
+            .center_y()
+            .justify_between()
+            .child(label)
+            .child(control)
+    }
 }
 
 fn separator(key: &str, hair: Color) -> El {
@@ -4197,7 +4490,12 @@ fn separator(key: &str, hair: Color) -> El {
 }
 
 fn toggle_row(s: &Sash, key: &str, label: &str, on: bool, flip: fn(&mut Sash)) -> El {
-    setting_row(s, key, label, toggle_switch(on))
+    let switch = if settings_narrow(s) {
+        row().w_full().justify_end().child(toggle_switch(on))
+    } else {
+        toggle_switch(on)
+    };
+    setting_row(s, key, label, switch)
         .role("switch")
         .label(label.to_string())
         .checked(on)
@@ -4428,7 +4726,13 @@ fn shortcut_control(s: &Sash) -> El {
 fn height_control(s: &Sash, value: f32) -> El {
     let t = s.theme();
     let accent = srgb(ACCENT, 1.0);
-    let (w, h, k, bar) = (170.0, 20.0, 14.0, 4.0);
+    let narrow = settings_narrow(s);
+    let w = if narrow {
+        (settings_control_width(s) - 10.0 - 44.0).max(100.0)
+    } else {
+        170.0
+    };
+    let (h, k, bar) = (20.0, 14.0, 4.0);
     let travel = w - k;
     let to_value = move |x: f32| ((x - k / 2.0) / travel).clamp(0.2, 1.0);
     let label = if value >= 0.995 {
@@ -4437,10 +4741,11 @@ fn height_control(s: &Sash, value: f32) -> El {
         format!("{}%", (value * 100.0).round() as i32)
     };
 
-    row()
-        .key("height-control")
-        .gap(10.0)
-        .center_y()
+    let mut control = row().key("height-control").gap(10.0).center_y();
+    if narrow {
+        control = control.w_full().justify_between();
+    }
+    control
         .child(
             el().key("height-slider")
                 .role("slider")
@@ -4522,7 +4827,13 @@ fn slider_row(
 ) -> El {
     let t = s.theme();
     let accent = srgb(ACCENT, 1.0);
-    let (w, h, k, bar) = (150.0, 20.0, 14.0, 4.0);
+    let narrow = settings_narrow(s);
+    let w = if narrow {
+        (settings_control_width(s) - 10.0 - 72.0).max(100.0)
+    } else {
+        150.0
+    };
+    let (h, k, bar) = (20.0, 14.0, 4.0);
     let travel = w - k;
     let shown = s
         .slider
@@ -4536,10 +4847,11 @@ fn slider_row(
     };
     let label = format(shown);
 
-    row()
-        .key(format!("{key}-control"))
-        .gap(10.0)
-        .center_y()
+    let mut control = row().key(format!("{key}-control")).gap(10.0).center_y();
+    if narrow {
+        control = control.w_full().justify_between();
+    }
+    control
         .child(
             el().key(format!("{key}-slider"))
                 .role("slider")
@@ -4764,7 +5076,7 @@ fn tab_menu_card(s: &Sash, menu: TabMenu) -> El {
         .child(
             item("tab-duplicate", "Duplicate Tab").on_press(move |s: &mut Sash| {
                 s.tab_menu = None;
-                s.duplicate_tab();
+                s.duplicate_tab_at(menu.tab);
             }),
         )
         .child(
@@ -4886,16 +5198,22 @@ fn rename_overlay(s: &Sash) -> El {
                         .px(8.0)
                         .radius(6.0)
                         .fill(Color::WHITE.alpha(0.07))
-                        .on_input_key(|s: &mut Sash, ev: &KeyEvent, _tx: &mut Tx| match ev.key {
-                            Key::Enter => {
-                                s.commit_rename();
-                                true
+                        .on_input_key(|s: &mut Sash, ev: &KeyEvent, tx: &mut Tx| {
+                            if Sash::is_editor_chord(ev) {
+                                s.command(ev, tx);
+                                return true;
                             }
-                            Key::Escape => {
-                                s.cancel_rename();
-                                true
+                            match ev.key {
+                                Key::Enter => {
+                                    s.commit_rename();
+                                    true
+                                }
+                                Key::Escape => {
+                                    s.cancel_rename();
+                                    true
+                                }
+                                _ => false,
                             }
-                            _ => false,
                         })
                         .on_edit(|s: &mut Sash| &mut s.rename.as_mut().expect("rename open").edit),
                 )
@@ -4990,26 +5308,32 @@ fn palette_card(s: &Sash) -> El {
                     s.palette.selected = 0;
                     tx.instant();
                 })
-                .on_input_key(|s: &mut Sash, ev: &KeyEvent, tx: &mut Tx| match ev.key {
-                    Key::Enter => {
-                        s.run_palette(tx);
-                        true
+                .on_input_key(|s: &mut Sash, ev: &KeyEvent, tx: &mut Tx| {
+                    if Sash::is_editor_chord(ev) {
+                        s.command(ev, tx);
+                        return true;
                     }
-                    Key::Escape => {
-                        s.close_palette();
-                        true
+                    match ev.key {
+                        Key::Enter => {
+                            s.run_palette(tx);
+                            true
+                        }
+                        Key::Escape => {
+                            s.close_palette();
+                            true
+                        }
+                        Key::Up => {
+                            s.move_palette(-1);
+                            tx.instant();
+                            true
+                        }
+                        Key::Down => {
+                            s.move_palette(1);
+                            tx.instant();
+                            true
+                        }
+                        _ => false,
                     }
-                    Key::Up => {
-                        s.move_palette(-1);
-                        tx.instant();
-                        true
-                    }
-                    Key::Down => {
-                        s.move_palette(1);
-                        tx.instant();
-                        true
-                    }
-                    _ => false,
                 })
                 .on_edit(|s: &mut Sash| &mut s.palette.edit),
         );
@@ -5277,7 +5601,11 @@ fn find_bar(s: &Sash, m: &Metrics, cols: u16, ox: f32, oy: f32) -> El {
                 // A focused field keeps its own keys, so `El::on_key` never runs
                 // here; `on_input_key` does, before the editor. Escape stays the
                 // field's blur, which `sync_find` turns into a close.
-                .on_input_key(|s: &mut Sash, ev: &KeyEvent, _tx: &mut Tx| {
+                .on_input_key(|s: &mut Sash, ev: &KeyEvent, tx: &mut Tx| {
+                    if Sash::is_editor_chord(ev) {
+                        s.command(ev, tx);
+                        return true;
+                    }
                     if ev.key == Key::Enter {
                         s.find_next(!ev.mods.shift);
                         true
@@ -5426,6 +5754,85 @@ fn split_divider(boundary: &Boundary, index: usize) -> El {
                 }
             },
         )
+}
+
+/// The style bits that decide how a run is painted. Cells only merge into one
+/// run when all of these agree: weight, slant, opacity, blink, and every
+/// decoration line change either the glyph or what is drawn over it.
+fn run_style_flags(flags: u16) -> u16 {
+    flags
+        & (FLAG_BOLD
+            | FLAG_FAINT
+            | FLAG_ITALIC
+            | FLAG_BLINK
+            | FLAG_STRIKETHROUGH
+            | FLAG_OVERLINE
+            | FLAG_UNDERLINE)
+}
+
+/// Thickness of a decoration line, in logical pixels.
+const RULE: f32 = 1.0;
+
+/// One decoration line inside a cell: its top edge and height, in cell-local
+/// coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rule {
+    y: f32,
+    h: f32,
+}
+
+/// The decoration lines a run's style paints over its cells. Overline hugs the
+/// top, strikethrough crosses the middle and underline sits at the bottom; a
+/// double underline gets a second line just above the first. A slot is `None`
+/// when the style asks for no such line.
+fn decoration_lines(flags: u16, ch: f32) -> [Option<Rule>; 4] {
+    let underline = flags & FLAG_UNDERLINE;
+    [
+        (flags & FLAG_OVERLINE != 0).then_some(Rule { y: 1.0, h: RULE }),
+        (flags & FLAG_STRIKETHROUGH != 0).then_some(Rule {
+            y: (ch * 0.5).round(),
+            h: RULE,
+        }),
+        (underline != 0).then_some(Rule {
+            y: (ch - 2.0).max(0.0),
+            h: RULE,
+        }),
+        (underline == 2 << 8).then_some(Rule {
+            y: (ch - 4.5).max(0.0),
+            h: RULE,
+        }),
+    ]
+}
+
+/// Text blink phase: about 1 Hz, on for the first half of every second.
+fn blink_phase(now: f64) -> bool {
+    now.rem_euclid(1.0) < 0.5
+}
+
+impl Sash {
+    /// Whether SGR blink text is in its visible half-cycle.
+    pub fn blink_on(&self) -> bool {
+        blink_phase(self.now)
+    }
+
+    /// Whether any visible cell is blinking. The frame pump keeps waking while
+    /// this is true so the phase can flip; hidden panes and the settings page
+    /// do not need frames.
+    pub fn has_blink(&self) -> bool {
+        self.shown
+            && !self.settings.open
+            && self.active_tab().is_some_and(|tab| {
+                tab.panes.iter().enumerate().any(|(index, pane)| {
+                    (!tab.zoomed || index == tab.focus)
+                        && pane
+                            .vt
+                            .grid()
+                            .cells
+                            .iter()
+                            .any(|cell| cell.flags & FLAG_BLINK != 0)
+                })
+            })
+    }
 }
 
 /// One pane's grid, overlays and pointer handling, placed at its slice of the
@@ -5686,16 +6093,21 @@ fn pane_terminal(s: &Sash, pane: &Pane, index: usize, focused: bool, split: bool
     // one, which is how a split says where the keyboard goes.
     if focused && grid.cursor_visible {
         if let Some((cx, cy)) = grid.cursor {
+            // A cursor on the tail of a wide glyph covers the whole glyph: back
+            // up one cell and span two, instead of sitting half a cell off.
+            let wide = grid.cursor_wide_tail;
+            let cx = if wide { cx.saturating_sub(1) } else { cx };
+            let cw = if wide { 2.0 * m.cw } else { m.cw };
             let (w, h, x, y) = match grid.cursor_style.unwrap_or(CursorStyle::Block) {
                 CursorStyle::Bar => (2.0, m.ch, ox + cx as f32 * m.cw, oy + cy as f32 * m.ch),
                 CursorStyle::Underline => (
-                    m.cw,
+                    cw,
                     2.0,
                     ox + cx as f32 * m.cw,
                     oy + cy as f32 * m.ch + m.ch - 2.0,
                 ),
                 CursorStyle::Block | CursorStyle::Hollow => {
-                    (m.cw, m.ch, ox + cx as f32 * m.cw, oy + cy as f32 * m.ch)
+                    (cw, m.ch, ox + cx as f32 * m.cw, oy + cy as f32 * m.ch)
                 }
             };
             area = area.child(
@@ -5710,7 +6122,7 @@ fn pane_terminal(s: &Sash, pane: &Pane, index: usize, focused: bool, split: bool
             area = area.child(
                 el().key(format!("ime-caret-{index}"))
                     .absolute(x, y)
-                    .size(1.0, m.ch)
+                    .size(if wide { 2.0 * m.cw } else { 1.0 }, m.ch)
                     .ime_cursor(),
             );
         }
@@ -5720,6 +6132,7 @@ fn pane_terminal(s: &Sash, pane: &Pane, index: usize, focused: bool, split: bool
     // skipped so a run never starts mid-gap. Block and box characters break a
     // run: the font's em box is shorter than the cell, so drawing them as text
     // leaves seams through block art and between the rows of a border.
+    let blink_on = s.blink_on();
     for y in 0..grid.rows {
         let mut x = 0u16;
         while x < grid.cols {
@@ -5729,6 +6142,10 @@ fn pane_terminal(s: &Sash, pane: &Pane, index: usize, focused: bool, split: bool
                 continue;
             }
             if let Some(ch) = special_cell(&cell.text) {
+                if cell.flags & FLAG_BLINK != 0 && !blink_on {
+                    x += 1;
+                    continue;
+                }
                 let alpha = if cell.flags & FLAG_FAINT != 0 {
                     0.6
                 } else {
@@ -5752,14 +6169,14 @@ fn pane_terminal(s: &Sash, pane: &Pane, index: usize, focused: bool, split: bool
                 continue;
             }
             let fg = cell.fg;
-            let attr = cell.flags & (FLAG_BOLD | FLAG_FAINT);
+            let attr = run_style_flags(cell.flags);
             let start = x;
             let mut run = String::new();
             while x < grid.cols {
                 let Some(c) = grid.cell(x, y) else { break };
                 if c.text.is_empty()
                     || c.fg != fg
-                    || (c.flags & (FLAG_BOLD | FLAG_FAINT)) != attr
+                    || run_style_flags(c.flags) != attr
                     || special_cell(&c.text).is_some()
                 {
                     break;
@@ -5770,17 +6187,45 @@ fn pane_terminal(s: &Sash, pane: &Pane, index: usize, focused: bool, split: bool
             if run.is_empty() {
                 continue;
             }
+            // The off half of a blink hides the glyphs and their decorations,
+            // but the run still consumed its cells above, so neighbours stay put.
+            if attr & FLAG_BLINK != 0 && !blink_on {
+                continue;
+            }
             let weight = if attr & FLAG_BOLD != 0 { 700.0 } else { 400.0 };
             let alpha = if attr & FLAG_FAINT != 0 { 0.6 } else { 1.0 };
+            let mut font = s.run_style(weight);
+            if attr & FLAG_ITALIC != 0 {
+                font = font.italic();
+            }
             area = area.child(
                 text(run)
                     .key(format!("tx-{index}-{y}-{start}"))
                     .transition(instant)
-                    .font(s.run_style(weight))
+                    .font(font)
                     .color(srgb(fg, alpha))
                     .absolute(ox + start as f32 * m.cw, oy + y as f32 * m.ch)
                     .h(m.ch),
             );
+            // Underline, strikethrough and overline are rules over the run, not
+            // glyphs, so they are quads in the text colour and span its cells.
+            // A wide glyph ends its run at the following empty spacer, so the
+            // lead cell covers two columns even though the run counts one.
+            let mut run_w = (x - start) as f32 * m.cw;
+            if x < grid.cols && grid.cell(x - 1, y).is_some_and(|cell| cell.wide) {
+                run_w += m.cw;
+            }
+            let cell_y = oy + y as f32 * m.ch;
+            for (i, rule) in decoration_lines(attr, m.ch).into_iter().enumerate() {
+                let Some(rule) = rule else { continue };
+                area = area.child(
+                    el().key(format!("dec-{index}-{y}-{start}-{i}"))
+                        .transition(instant)
+                        .absolute(ox + start as f32 * m.cw, cell_y + rule.y)
+                        .size(run_w, rule.h)
+                        .fill(srgb(fg, alpha)),
+                );
+            }
         }
     }
 
@@ -5843,7 +6288,7 @@ fn paste_overlay(s: &Sash) -> El {
     let Some(pending) = &s.pending_paste else {
         return el();
     };
-    let lines = pending.lines().count().max(1);
+    let lines = pending.text.lines().count().max(1);
     el().key("paste-overlay")
         .absolute(0.0, 0.0)
         .w_full()
@@ -5917,6 +6362,7 @@ pub const DEMO_SCREEN: &str = concat!(
     "\r\n",
     "\x1b[32m❯\x1b[0m printf '\\033[1mbold\\033[0m \\033[31mred\\033[0m \\033[44m blue bg \\033[0m\\n'\r\n",
     "\x1b[1mbold\x1b[0m \x1b[31mred\x1b[0m \x1b[44m blue bg \x1b[0m\r\n",
+    "\x1b[3mitalic\x1b[0m \x1b[4munder\x1b[0m \x1b[9mstrike\x1b[0m \x1b[53mover\x1b[0m \x1b[4m界界\x1b[0m\r\n",
     "\r\n",
     "\x1b[32m❯\x1b[0m \x1b[7m \x1b[0m\r\n",
 );
@@ -5989,6 +6435,64 @@ mod tests {
                 ..Default::default()
             },
         }));
+    }
+
+    #[test]
+    fn closing_a_tab_retargets_or_cancels_transient_prompts() {
+        // A prompt for a tab above the closed one follows it down; a prompt for
+        // the closed tab is cancelled rather than acting on its successor.
+        assert_eq!(shift_index(0, 1), Some(0));
+        assert_eq!(shift_index(1, 1), None);
+        assert_eq!(shift_index(3, 1), Some(2));
+        let menu = TabMenu {
+            tab: 2,
+            x: 0.0,
+            y: 0.0,
+        };
+        assert_eq!(shift_index(menu.tab, 1), Some(1));
+    }
+
+    #[test]
+    fn dialogs_forward_only_the_app_chords_they_need() {
+        let cmd = Mods {
+            cmd: true,
+            ..Default::default()
+        };
+        // Zoom and page scrolling are eaten by text fields; the app takes them.
+        for key in [Key::Enter, Key::Up, Key::Down, Key::Home, Key::End] {
+            assert!(Sash::is_editor_chord(&KeyEvent { key, mods: cmd }));
+        }
+        // Field editing and ordinary typing stay with the field.
+        for key in [Key::Command('a'), Key::Text("a".into())] {
+            assert!(!Sash::is_editor_chord(&KeyEvent { key, mods: cmd }));
+        }
+        assert!(!Sash::is_editor_chord(&KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        }));
+        // The welcome card cannot destroy the tab behind it.
+        assert!(Sash::welcome_chord(&KeyEvent {
+            key: Key::Command('q'),
+            mods: cmd
+        }));
+        assert!(!Sash::welcome_chord(&KeyEvent {
+            key: Key::Command('w'),
+            mods: cmd
+        }));
+    }
+
+    #[test]
+    fn a_dragged_tab_remaps_indices_between_its_old_and_new_slots() {
+        // 0 1 2 3 4, move 1 to 3 -> 0 2 3 1 4.
+        assert_eq!(after_move(0, 1, 3), 0);
+        assert_eq!(after_move(1, 1, 3), 3);
+        assert_eq!(after_move(2, 1, 3), 1);
+        assert_eq!(after_move(3, 1, 3), 2);
+        assert_eq!(after_move(4, 1, 3), 4);
+        // Move 4 to 0 -> 4 0 1 2 3.
+        assert_eq!(after_move(4, 4, 0), 0);
+        assert_eq!(after_move(0, 4, 0), 1);
+        assert_eq!(after_move(3, 4, 0), 4);
     }
 
     #[test]
@@ -6080,5 +6584,50 @@ mod tests {
             assert_eq!(parsed, shortcut, "{stored} must parse back at launch");
             assert_eq!(pretty_hotkey(&stored), pretty);
         }
+    }
+
+    #[test]
+    fn runs_merge_only_when_every_rendered_attribute_matches() {
+        assert_eq!(run_style_flags(0), 0);
+        // Inverse is resolved into fg/bg when the cell is read, so it never
+        // splits a run; invisible cells have no text to split.
+        assert_eq!(run_style_flags(crate::term::FLAG_INVERSE), 0);
+        let all = FLAG_BOLD
+            | FLAG_FAINT
+            | FLAG_ITALIC
+            | FLAG_BLINK
+            | FLAG_STRIKETHROUGH
+            | FLAG_OVERLINE
+            | FLAG_UNDERLINE;
+        assert_eq!(run_style_flags(all), all);
+        assert_ne!(run_style_flags(FLAG_ITALIC), run_style_flags(0));
+        assert_ne!(run_style_flags(FLAG_UNDERLINE), run_style_flags(0));
+    }
+
+    #[test]
+    fn decorations_sit_at_the_top_middle_and_bottom() {
+        let ch = 17.0;
+        let lines = decoration_lines(FLAG_OVERLINE | FLAG_STRIKETHROUGH | FLAG_UNDERLINE, ch);
+        let ys: Vec<f32> = lines.iter().flatten().map(|rule| rule.y).collect();
+        assert_eq!(ys, vec![1.0, (ch * 0.5).round(), ch - 2.0]);
+
+        // Double underline adds one line above the bottom rule.
+        let double = decoration_lines(2 << 8, ch);
+        let rules: Vec<Rule> = double.iter().flatten().copied().collect();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].y, ch - 2.0);
+        assert_eq!(rules[1].y, ch - 4.5);
+
+        assert!(decoration_lines(0, ch).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn blink_is_on_for_the_first_half_of_each_second() {
+        assert!(blink_phase(0.0));
+        assert!(blink_phase(0.49));
+        assert!(!blink_phase(0.5));
+        assert!(!blink_phase(0.99));
+        assert!(blink_phase(1.0));
+        assert!(blink_phase(2.25));
     }
 }

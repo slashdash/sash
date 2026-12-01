@@ -10,13 +10,26 @@ use crate::ffi;
 use super::Vt;
 
 pub(crate) fn encode(vt: &mut Vt, ev: &KeyEvent, base: Option<char>) -> Vec<u8> {
-    let Some(key) = map_key(&ev.key) else {
+    // macOS composes Option into the text (Option+B arrives as "∫"), but with
+    // option-as-alt the pty must see ESC followed by the key's base character.
+    // Rune passes that character in `base`, so present it as the key identity:
+    // physical key, unshifted codepoint, and text.
+    let alt_base = base.filter(|_| alt_means_escape(ev));
+    let key = alt_base
+        .and_then(mapped_char_key)
+        .or_else(|| map_key(&ev.key));
+    let Some(key) = key else {
         return Vec::new();
     };
-    let text = match &ev.key {
+    let composed = match &ev.key {
         Key::Text(s) => Some(s.as_str()),
         _ => None,
     };
+    let base_text = alt_base.map(|c| {
+        let c = if ev.mods.shift { shifted(c) } else { c };
+        c.to_string()
+    });
+    let text = base_text.as_deref().or(composed);
     let consumed = consumed_mods(ev, text, base);
     let unshifted = base
         .map(|c| c as u32)
@@ -26,6 +39,24 @@ pub(crate) fn encode(vt: &mut Vt, ev: &KeyEvent, base: Option<char>) -> Vec<u8> 
     let (encoder, event, key_text) = vt.raw();
 
     unsafe {
+        // libghostty only adds the Alt escape prefix when DEC mode 1036 is on,
+        // which a shell may never enable, so option-as-alt alone would yield the
+        // bare text. Sash treats Option as Alt, so force both options for this
+        // event; the next encode_key resets them from the terminal.
+        if alt_base.is_some() {
+            let prefix: u8 = 1;
+            let _ = ffi::ghostty_key_encoder_set(
+                encoder,
+                ffi::GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX,
+                &prefix as *const u8 as *const std::ffi::c_void,
+            );
+            let as_alt: ffi::GhosttyOptionAsAlt = ffi::GHOSTTY_OPTION_AS_ALT_TRUE;
+            let _ = ffi::ghostty_key_encoder_set(
+                encoder,
+                ffi::GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
+                &as_alt as *const ffi::GhosttyOptionAsAlt as *const std::ffi::c_void,
+            );
+        }
         let _ = ffi::ghostty_key_event_set_action(event, ffi::GHOSTTY_KEY_ACTION_PRESS);
         let _ = ffi::ghostty_key_event_set_key(event, key);
         let _ = ffi::ghostty_key_event_set_mods(event, mods);
@@ -118,6 +149,49 @@ fn consumed_mods(ev: &KeyEvent, text: Option<&str>, base: Option<char>) -> ffi::
         bits |= ffi::GHOSTTY_MODS_SHIFT as u16;
     }
     bits
+}
+
+/// The US-layout character a physical key types with Shift, matching the
+/// layout assumption in `char_key`. Sash already hard-codes US positions; a
+/// non-US layout supplies the base through `key_base` and this keeps the
+/// common shifted forms intact for legacy (non-Kitty) encoders.
+fn shifted(c: char) -> char {
+    match c {
+        'a'..='z' => c.to_ascii_uppercase(),
+        '0' => ')',
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '`' => '~',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        other => other,
+    }
+}
+
+/// Whether Option stands in for Alt on this event, so the key's base character
+/// is what the pty must receive. Cmd and Ctrl chords stay app-owned.
+fn alt_means_escape(ev: &KeyEvent) -> bool {
+    ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.logo && matches!(ev.key, Key::Text(_))
+}
+
+fn mapped_char_key(c: char) -> Option<ffi::GhosttyKey> {
+    let key = char_key(c);
+    (key != ffi::GHOSTTY_KEY_UNIDENTIFIED).then_some(key)
 }
 
 fn unshifted_codepoint(c: char) -> u32 {
@@ -310,6 +384,93 @@ mod tests {
             },
         };
         assert_eq!(vt.encode_key(&ev, Some(' ')), b"[32;2u");
+    }
+
+    #[test]
+    fn option_shift_keeps_the_shifted_base() {
+        let mut vt = Vt::new(80, 24, 10, 20);
+        let ev = KeyEvent {
+            key: Key::Text("ı".into()),
+            mods: Mods {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(vt.encode_key(&ev, Some('b')), b"\x1bB");
+        let digit = KeyEvent {
+            key: Key::Text("⁄".into()),
+            mods: Mods {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(vt.encode_key(&digit, Some('1')), b"\x1b!");
+    }
+
+    #[test]
+    fn option_under_kitty_reports_the_base_key() {
+        let mut vt = Vt::new(80, 24, 10, 20);
+        vt.write(b"\x1b[=5u");
+        let ev = KeyEvent {
+            key: Key::Text("∫".into()),
+            mods: Mods {
+                alt: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(vt.encode_key(&ev, Some('b')), b"\x1b[98;3u");
+        let shifted_ev = KeyEvent {
+            key: Key::Text("ı".into()),
+            mods: Mods {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+        };
+        // Kitty reports the alternate (Shift) key alongside the base key.
+        assert_eq!(vt.encode_key(&shifted_ev, Some('b')), b"\x1b[98:66;4u");
+    }
+
+    #[test]
+    fn option_as_alt_sends_the_base_character() {
+        // macOS reports Option+B as the composed "∫"; with option-as-alt the pty
+        // must see ESC followed by the physical key's base character.
+        let mut vt = Vt::new(80, 24, 10, 20);
+        let alt = Mods {
+            alt: true,
+            ..Default::default()
+        };
+        let option_b = KeyEvent {
+            key: Key::Text("∫".into()),
+            mods: alt,
+        };
+        assert_eq!(vt.encode_key(&option_b, Some('b')), b"\x1bb");
+        for (composed, base) in [("¡", '1'), ("≤", ','), ("÷", '/')] {
+            let ev = KeyEvent {
+                key: Key::Text(composed.into()),
+                mods: alt,
+            };
+            let mut want = vec![0x1b];
+            want.extend_from_slice(base.to_string().as_bytes());
+            assert_eq!(vt.encode_key(&ev, Some(base)), want, "Option+{base}");
+        }
+        // Without Option the text passes through untouched.
+        let plain = KeyEvent {
+            key: Key::Text("b".into()),
+            mods: Mods::default(),
+        };
+        assert_eq!(vt.encode_key(&plain, Some('b')), b"b");
+        // Cmd chords belong to the app, not the pty.
+        let cmd = KeyEvent {
+            key: Key::Command('b'),
+            mods: Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        };
+        assert!(vt.encode_key(&cmd, None).is_empty());
     }
 
     #[test]
