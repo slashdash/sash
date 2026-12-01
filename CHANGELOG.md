@@ -83,6 +83,10 @@ All notable changes to Sash are recorded here. The format follows
 
 ### Changed
 
+- The four unmaintained transitive advisories from the weekly RustSec audit
+  (ttf-parser, zbus_names, zvariant, zvariant_derive) are recorded as reviewed
+  exceptions in `.cargo/audit.toml`, each naming the dependent that must
+  migrate first.
 - Building from source now requires Rust 1.88: the MSRV rises for let-chains in
   edition 2024, and `Cargo.toml`, the README and CONTRIBUTING agree on it.
 - Build libghostty-vt 1.0.2 from the pinned stable source with Zig, replacing

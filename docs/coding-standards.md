@@ -163,6 +163,10 @@ The reporting policy is in [`SECURITY.md`](../SECURITY.md).
 - CI runs `reuse lint`, gitleaks and a RustSec audit. A yanked or vulnerable
   crate fails the branch; do not pin around it without a note in the pull
   request.
+- An unmaintained transitive crate is not forked or pinned around silently.
+  Record it in `.cargo/audit.toml` with the dependent that must migrate first,
+  and remove the entry when that dependent does. Unmaintained is the only
+  category that may be ignored; a vulnerability is fixed or removed.
 
 ## Documentation
 

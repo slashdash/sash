@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Sash contributors
+# SPDX-License-Identifier: MIT
+
+# Unmaintained transitive crates that cannot be replaced yet. Each entry names
+# the dependent that has to migrate first; remove it once that dependent does.
+# A *vulnerable* crate is fixed or removed, never listed here.
+[advisories]
+ignore = [
+    # ttf-parser 0.25.1 <- owned_ttf_parser <- ab_glyph <- sctk-adwaita 0.10
+    # (Wayland client-side decorations in Rune's patched winit). sctk-adwaita
+    # 0.12 still uses ab_glyph and has not moved to skrifa.
+    "RUSTSEC-2026-0192",
+    # zbus 5.x split crates: ksni 0.3.8 (under tray-icon 0.27), atspi 0.30 and
+    # accesskit_unix 0.24.1 all still require zbus 5. zbus 6 is unreachable
+    # until those dependents migrate.
+    "RUSTSEC-2026-0370", # zvariant 5.15.1
+    "RUSTSEC-2026-0371", # zbus_names 4.3.5
+    "RUSTSEC-2026-0372", # zvariant_derive 5.15.1
+]
