@@ -126,7 +126,7 @@ directory.
 
 ## Build from source
 
-Requirements: macOS 12+, Rust 1.85+ (edition 2024), Zig 0.17+, and the Xcode
+Requirements: macOS 12+, Rust 1.88+ (edition 2024), Zig 0.17+, and the Xcode
 command-line tools.
 
 ```sh
@@ -301,7 +301,7 @@ applies before the click is over.
 ```sh
 cargo test
 cargo fmt --check
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 ```
 
 The suite runs without a window: VT parsing and colours, OSC 7/8/9/52/133,
@@ -330,7 +330,10 @@ or tab closes and on quit, and removed when the last tab closes.
 
 Module layout, the poll loop, display placement and the rendering model are in
 [`docs/architecture.md`](docs/architecture.md); decisions with real trade-offs
-are recorded in [`docs/adr/`](docs/adr/).
+are recorded in [`docs/adr/`](docs/adr/). The code standard is
+[`docs/coding-standards.md`](docs/coding-standards.md), borrowed from Ghostty,
+kitty, Alacritty and WezTerm; [`AGENTS.md`](AGENTS.md) is the quick reference
+for coding agents.
 
 ## Limitations
 

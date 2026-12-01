@@ -18,6 +18,7 @@ libghostty is extended, not duplicated here.
 | `src/term/keys.rs` | Rune `KeyEvent` → `GhosttyKeyEvent` → pty bytes via libghostty's encoder |
 | `src/term/pty.rs` | portable-pty session, reader thread → channel, writer, resize, live pid/cwd, foreground job detection |
 | `src/term/cwd.rs` | `proc_pidinfo` fallback for a shell's live directory (zsh emits no OSC 7 by default) |
+| `src/ffi.rs` | libghostty-vt bindings, generated at build time from the shipped headers |
 | `src/cell_glyphs.rs` | cell-grid rectangles for block elements and box drawing, so TUI logos, meters and frames tile without seams |
 | `src/selection.rs` | drag/word/line selection over the grid, copy text with trailing-space trimming |
 | `src/split.rs` | pane split tree: insert, remove, focus order, draggable ratios, serialisable layouts and rectangle layout; no terminal state |
@@ -26,6 +27,7 @@ libghostty is extended, not duplicated here.
 | `src/tray.rs` | `tray-icon` (NSStatusItem on macOS, the notification area on Windows, StatusNotifierItem on Linux), with a generated ghost glyph; left-click can toggle the panel and right-click opens the menu |
 | `src/integration.rs` | optional OSC 133 shell snippets and the guarded rc-file installer for zsh, bash and fish |
 | `src/ipc.rs` | `sash open/run/toggle/settings/new-tab` client and the token-guarded Unix-socket listener (0600, in the config directory) |
+| `src/config.rs` | config and session schema, defaults, clamping and atomic saves |
 | `src/platform/` | Shared `Screen`/`Display` geometry and per-desktop backends: AppKit menu-bar insets, panel level and physical-top placement on macOS; Rune monitor and work-area queries on Windows; X11/XWayland monitor queries on Linux. |
 | `src/lib.rs` | AppSpec wiring: panel options, global shortcut, poll loop, key routing |
 
