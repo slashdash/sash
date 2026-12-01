@@ -363,6 +363,18 @@ pub fn listen() {
     });
 }
 
+/// Check one request line against the token before anything in it reaches the
+/// app. A wrong token and a malformed line get different replies so a client can
+/// tell a stale token from a bug, but neither touches the UI thread.
+#[cfg(unix)]
+fn admit(line: &str, token: &str) -> Result<ExternalCommand, &'static str> {
+    match serde_json::from_str::<Incoming>(line) {
+        Ok(incoming) if !token.is_empty() && incoming.token == token => Ok(incoming.command),
+        Ok(_) => Err("denied"),
+        Err(_) => Err("bad request"),
+    }
+}
+
 #[cfg(unix)]
 fn serve(
     mut stream: std::os::unix::net::UnixStream,
@@ -377,10 +389,9 @@ fn serve(
     let mut line = String::new();
     let reply = match BufReader::new(&stream).read_line(&mut line) {
         Ok(0) | Err(_) => return,
-        Ok(_) => match serde_json::from_str::<Incoming>(&line) {
-            Ok(incoming) if incoming.token == token => {
+        Ok(_) => match admit(&line, token) {
+            Ok(command) => {
                 let (done, wait) = mpsc::channel();
-                let command = incoming.command;
                 handle.update(move |sash, tx| {
                     sash.handle_external(command, tx);
                     let _ = done.send(());
@@ -390,8 +401,7 @@ fn serve(
                     Err(_) => "timeout".to_string(),
                 }
             }
-            Ok(_) => "denied".to_string(),
-            Err(_) => "bad request".to_string(),
+            Err(refusal) => refusal.to_string(),
         },
     };
     let _ = stream.write_all(format!("{reply}\n").as_bytes());
@@ -446,6 +456,16 @@ mod tests {
     #[test]
     fn an_empty_run_is_an_error() {
         assert!(parse(&args(&["run"])).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_request_with_any_other_token_is_refused() {
+        let line = r#"{"token":"right","command":{"action":"toggle"}}"#;
+        assert!(matches!(admit(line, "right"), Ok(ExternalCommand::Toggle)));
+        assert_eq!(admit(line, "wrong").err(), Some("denied"));
+        assert_eq!(admit(line, "").err(), Some("denied"));
+        assert_eq!(admit("not json", "right").err(), Some("bad request"));
     }
 
     #[cfg(unix)]

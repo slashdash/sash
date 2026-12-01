@@ -5226,6 +5226,8 @@ fn rename_overlay(s: &Sash) -> El {
                                 _ => false,
                             }
                         })
+                        // The field exists only in a tree built while `s.rename` is
+                        // `Some`, so the expect below cannot fire.
                         .on_edit(|s: &mut Sash| &mut s.rename.as_mut().expect("rename open").edit),
                 )
                 .child(
@@ -6102,41 +6104,42 @@ fn pane_terminal(s: &Sash, pane: &Pane, index: usize, focused: bool, split: bool
 
     // Cursor under the text so glyphs stay readable. Only the focused pane shows
     // one, which is how a split says where the keyboard goes.
-    if focused && grid.cursor_visible {
-        if let Some((cx, cy)) = grid.cursor {
-            // A cursor on the tail of a wide glyph covers the whole glyph: back
-            // up one cell and span two, instead of sitting half a cell off.
-            let wide = grid.cursor_wide_tail;
-            let cx = if wide { cx.saturating_sub(1) } else { cx };
-            let cw = if wide { 2.0 * m.cw } else { m.cw };
-            let (w, h, x, y) = match grid.cursor_style.unwrap_or(CursorStyle::Block) {
-                CursorStyle::Bar => (2.0, m.ch, ox + cx as f32 * m.cw, oy + cy as f32 * m.ch),
-                CursorStyle::Underline => (
-                    cw,
-                    2.0,
-                    ox + cx as f32 * m.cw,
-                    oy + cy as f32 * m.ch + m.ch - 2.0,
-                ),
-                CursorStyle::Block | CursorStyle::Hollow => {
-                    (cw, m.ch, ox + cx as f32 * m.cw, oy + cy as f32 * m.ch)
-                }
-            };
-            area = area.child(
-                el().key(format!("cursor-{index}"))
-                    .transition(instant)
-                    .absolute(x, y)
-                    .size(w, h)
-                    .fill(srgb(ACCENT, 0.55)),
-            );
-            // Tell the input method where the caret is, so candidates and the
-            // emoji picker open beside the text they will replace.
-            area = area.child(
-                el().key(format!("ime-caret-{index}"))
-                    .absolute(x, y)
-                    .size(if wide { 2.0 * m.cw } else { 1.0 }, m.ch)
-                    .ime_cursor(),
-            );
-        }
+    if focused
+        && grid.cursor_visible
+        && let Some((cx, cy)) = grid.cursor
+    {
+        // A cursor on the tail of a wide glyph covers the whole glyph: back
+        // up one cell and span two, instead of sitting half a cell off.
+        let wide = grid.cursor_wide_tail;
+        let cx = if wide { cx.saturating_sub(1) } else { cx };
+        let cw = if wide { 2.0 * m.cw } else { m.cw };
+        let (w, h, x, y) = match grid.cursor_style.unwrap_or(CursorStyle::Block) {
+            CursorStyle::Bar => (2.0, m.ch, ox + cx as f32 * m.cw, oy + cy as f32 * m.ch),
+            CursorStyle::Underline => (
+                cw,
+                2.0,
+                ox + cx as f32 * m.cw,
+                oy + cy as f32 * m.ch + m.ch - 2.0,
+            ),
+            CursorStyle::Block | CursorStyle::Hollow => {
+                (cw, m.ch, ox + cx as f32 * m.cw, oy + cy as f32 * m.ch)
+            }
+        };
+        area = area.child(
+            el().key(format!("cursor-{index}"))
+                .transition(instant)
+                .absolute(x, y)
+                .size(w, h)
+                .fill(srgb(ACCENT, 0.55)),
+        );
+        // Tell the input method where the caret is, so candidates and the
+        // emoji picker open beside the text they will replace.
+        area = area.child(
+            el().key(format!("ime-caret-{index}"))
+                .absolute(x, y)
+                .size(if wide { 2.0 * m.cw } else { 1.0 }, m.ch)
+                .ime_cursor(),
+        );
     }
 
     // Text runs: consecutive cells sharing fg + attributes, plus adjacent blank cells

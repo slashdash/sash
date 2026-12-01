@@ -18,6 +18,7 @@ mod imp {
     const MAXPATHLEN: usize = 1024;
 
     #[repr(C)]
+    // kernel-filled stat block, unread; kept so the C layout stays exact.
     #[allow(dead_code)]
     struct VinfoStat {
         vst_dev: u32,
@@ -44,6 +45,7 @@ mod imp {
     }
 
     #[repr(C)]
+    // kernel-filled vnode block, unread; kept so `vip_path` lands at its C offset.
     #[allow(dead_code)]
     struct VnodeInfo {
         vi_stat: VinfoStat,
@@ -53,6 +55,7 @@ mod imp {
     }
 
     #[repr(C)]
+    // kernel-filled `vip_vi`, unread; kept so `vip_path` lands at its C offset.
     #[allow(dead_code)]
     struct VnodeInfoPath {
         vip_vi: VnodeInfo,
@@ -60,19 +63,29 @@ mod imp {
     }
 
     #[repr(C)]
+    // kernel-filled root dir, unread; only `pvi_cdir.vip_path` is read.
     #[allow(dead_code)]
     struct ProcVnodePathInfo {
         pvi_cdir: VnodeInfoPath,
         pvi_rdir: VnodeInfoPath,
     }
 
+    // SAFETY: the signature matches libproc's `int proc_pidinfo(int, int,
+    // uint64_t, void *, int)`; every caller passes a live, aligned buffer of the
+    // stated size and checks the returned byte count before reading.
     unsafe extern "C" {
         fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
     }
 
     pub fn cwd_of(pid: u32) -> Option<PathBuf> {
+        // SAFETY: `ProcVnodePathInfo` is `#[repr(C)]` and made only of integers
+        // and byte arrays, so an all-zero bit pattern is a valid value; the kernel
+        // overwrites it before any field is read.
         let mut info: ProcVnodePathInfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<ProcVnodePathInfo>() as i32;
+        // SAFETY: `info` is a live, aligned local of exactly `size` bytes, which is
+        // what the pointer advertises and what the kernel may write; the returned
+        // byte count is checked against `size` before any field is read.
         let read = unsafe {
             proc_pidinfo(
                 pid as i32,

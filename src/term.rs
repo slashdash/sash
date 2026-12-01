@@ -176,6 +176,12 @@ struct Host {
     command_end: Option<CommandEnd>,
 }
 
+// SAFETY: libghostty calls this synchronously from `ghostty_terminal_vt_write`,
+// on the thread that owns the Vt, with the Host registered in `Vt::new` as
+// userdata. That Host lives in the same Vt and is dropped only after the
+// terminal handle is freed, so it is alive for every callback; `data` is
+// borrowed for this call alone, so the bytes are copied before returning. No
+// path here may panic, because a panic would unwind into C.
 unsafe extern "C" fn on_write_pty(
     _terminal: ffi::GhosttyTerminal,
     userdata: *mut c_void,
@@ -185,16 +191,28 @@ unsafe extern "C" fn on_write_pty(
     if userdata.is_null() || data.is_null() {
         return;
     }
+    // SAFETY: the non-null `userdata` is the Host inside the Vt that owns this
+    // terminal, and only that Vt's thread drives the terminal, so no other
+    // `&mut Host` is live during the callback.
     let host = unsafe { &mut *(userdata as *mut Host) };
     host.replies
+        // SAFETY: `data` and `len` are the reply bytes libghostty lends this call;
+        // `data` is non-null (checked above) and the bytes are copied into `replies`
+        // before the callback returns.
         .extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
 }
 
+// SAFETY: libghostty calls this during a VT write on the thread that owns the
+// Vt, with the Host registered in `Vt::new` as userdata. The title it reads is
+// copied inside the same call, and no path here may panic into C.
 unsafe extern "C" fn on_title_changed(terminal: ffi::GhosttyTerminal, userdata: *mut c_void) {
     if userdata.is_null() {
         return;
     }
     let mut title = ffi::GhosttyString::default();
+    // SAFETY: `terminal` is the live handle passed to this callback, and `title`
+    // is a local `GhosttyString` the callee writes through the out-pointer the
+    // data kind documents.
     let result = unsafe {
         ffi::ghostty_terminal_get(
             terminal,
@@ -205,24 +223,38 @@ unsafe extern "C" fn on_title_changed(terminal: ffi::GhosttyTerminal, userdata: 
     if result != ffi::GHOSTTY_SUCCESS || title.ptr.is_null() {
         return;
     }
+    // SAFETY: `title` borrows the terminal's title, valid until the next mutating
+    // terminal call; the bytes are copied here and no such call happens first.
     let bytes = unsafe { std::slice::from_raw_parts(title.ptr, title.len) };
+    // SAFETY: the non-null `userdata` is the Host of the Vt that owns `terminal`,
+    // reached only from that Vt's thread.
     let host = unsafe { &mut *(userdata as *mut Host) };
     host.title = String::from_utf8_lossy(bytes).into_owned();
 }
 
+// SAFETY: libghostty calls this during a VT write on the thread that owns the
+// Vt, with the Host registered in `Vt::new` as userdata. Setting a flag cannot
+// panic into C.
 unsafe extern "C" fn on_bell(_terminal: ffi::GhosttyTerminal, userdata: *mut c_void) {
     if userdata.is_null() {
         return;
     }
+    // SAFETY: `userdata` was null-checked above and is the Host registered with
+    // this terminal, which outlives every callback it makes.
     let host = unsafe { &mut *(userdata as *mut Host) };
     host.bell = true;
 }
 
+// SAFETY: libghostty calls this during a VT write on the thread that owns the
+// Vt, with the Host registered in `Vt::new` as userdata. The pwd string is
+// copied out before the call ends, and no path here may panic into C.
 unsafe extern "C" fn on_pwd_changed(terminal: ffi::GhosttyTerminal, userdata: *mut c_void) {
     if userdata.is_null() {
         return;
     }
     let mut raw = ffi::GhosttyString::default();
+    // SAFETY: `terminal` is the live handle passed to this callback, and `raw` is
+    // a local out-parameter of the type this data kind documents.
     let result = unsafe {
         ffi::ghostty_terminal_get(
             terminal,
@@ -233,11 +265,19 @@ unsafe extern "C" fn on_pwd_changed(terminal: ffi::GhosttyTerminal, userdata: *m
     if result != ffi::GHOSTTY_SUCCESS {
         return;
     }
+    // SAFETY: `raw` borrows the terminal's pwd, valid until the next mutating
+    // terminal call; `string_from` copies the bytes before one can happen.
     let text = unsafe { string_from(raw) };
+    // SAFETY: the non-null `userdata` is the Host of the Vt that owns `terminal`,
+    // reached only from that Vt's thread.
     let host = unsafe { &mut *(userdata as *mut Host) };
     host.pwd = decode_pwd(&text);
 }
 
+// SAFETY: libghostty calls this during a VT write on the thread that owns the
+// Vt, with the Host registered in `Vt::new` as userdata. The notification and
+// its strings are borrowed for this call and copied before it returns; no path
+// here may panic into C.
 unsafe extern "C" fn on_desktop_notification(
     _terminal: ffi::GhosttyTerminal,
     userdata: *mut c_void,
@@ -246,14 +286,25 @@ unsafe extern "C" fn on_desktop_notification(
     if userdata.is_null() || notification.is_null() {
         return;
     }
+    // SAFETY: `notification` was null-checked above and points at the request
+    // libghostty keeps alive for this call.
     let n = unsafe { &*notification };
+    // SAFETY: `userdata` is the Host of the Vt that owns this terminal, alive for
+    // the whole callback.
     let host = unsafe { &mut *(userdata as *mut Host) };
     host.notifications.push(Notification {
+        // SAFETY: the title is one of the borrowed strings in `notification`, valid
+        // until this callback returns, and `string_from` copies it.
         title: unsafe { string_from(n.title) },
+        // SAFETY: the body is the other borrowed string in `notification`, valid for
+        // the same call, and `string_from` copies it.
         body: unsafe { string_from(n.body) },
     });
 }
 
+// SAFETY: libghostty calls this during a VT write on the thread that owns the
+// Vt, with the Host registered in `Vt::new` as userdata. The report is a frozen
+// struct borrowed for this call, and no path here may panic into C.
 unsafe extern "C" fn on_progress(
     _terminal: ffi::GhosttyTerminal,
     userdata: *mut c_void,
@@ -262,7 +313,11 @@ unsafe extern "C" fn on_progress(
     if userdata.is_null() || report.is_null() {
         return;
     }
+    // SAFETY: `report` was null-checked above and is the frozen 8-byte report
+    // libghostty passes for the duration of this call.
     let r = unsafe { &*report };
+    // SAFETY: `userdata` is the Host of the Vt that owns this terminal, alive for
+    // the whole callback.
     let host = unsafe { &mut *(userdata as *mut Host) };
     host.progress = match r.state {
         ffi::GHOSTTY_TERMINAL_PROGRESS_STATE_REMOVE => None,
@@ -305,6 +360,11 @@ fn clipboard_fits(text: &str) -> bool {
 
 /// OSC 52 / iTerm2 / Kitty clipboard writes. The reply is mandatory: without it the
 /// program is told the write was refused.
+// SAFETY: libghostty calls this synchronously during a VT write on the thread
+// that owns the Vt, with the Host registered in `Vt::new` as userdata. The
+// request, its contents array and their strings are borrowed for this call
+// only, the reply is sent before returning, and a panic would unwind into C, so
+// every path here either copies data or answers the request.
 unsafe extern "C" fn on_clipboard_write(
     _terminal: ffi::GhosttyTerminal,
     _userdata: *mut c_void,
@@ -313,6 +373,8 @@ unsafe extern "C" fn on_clipboard_write(
     if write.is_null() {
         return;
     }
+    // SAFETY: `write` was null-checked above and is the request libghostty owns
+    // for the duration of this callback.
     let write = unsafe { &*write };
     let result = if write.location != ffi::GHOSTTY_CLIPBOARD_LOCATION_STANDARD {
         ffi::GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED
@@ -321,6 +383,8 @@ unsafe extern "C" fn on_clipboard_write(
         // from a grant it never stores; this policy stays the only authority.
         ffi::GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED
     } else {
+        // SAFETY: the request is live for this callback, so its contents array and the
+        // strings inside it stay readable until the reply is sent.
         match unsafe { clipboard_text(write) } {
             Some(Some(text)) if !clipboard_fits(&text) => {
                 ffi::GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA
@@ -359,22 +423,32 @@ fn reply_to(write: &ffi::GhosttyClipboardWrite, result: ffi::GhosttyClipboardWri
             result,
             remember: false,
         };
+        // SAFETY: `reply` belongs to the live request and is only callable during the
+        // callback, which is where this runs; `reply_data` is a sized local that
+        // outlives the call.
         unsafe { reply(write, &reply_data) };
     }
 }
 
 /// `Some(Some(text))` for a text representation, `Some(None)` for an explicit clear,
 /// and `None` when the request has no text representation.
+// SAFETY: `write` must be a request whose contents array and strings stay
+// readable for the duration of the call. In the app that is the request
+// libghostty passes to the clipboard callback; the tests below pass locals.
 unsafe fn clipboard_text(write: &ffi::GhosttyClipboardWrite) -> Option<Option<String>> {
     if write.contents_len == 0 || write.contents.is_null() {
         return Some(None);
     }
+    // SAFETY: `contents` is either empty or a non-null array of `contents_len`
+    // entries, both borrowed from the live request.
     let contents = unsafe { std::slice::from_raw_parts(write.contents, write.contents_len) };
     for content in contents {
+        // SAFETY: the mime is a string inside that live request.
         let mime = unsafe { bytes_from(content.mime) };
-        if mime == b"text/plain" || mime.starts_with(b"text/plain;") {
+        if mime.as_slice() == b"text/plain" || mime.starts_with(b"text/plain;") {
+            // SAFETY: the data string belongs to the same live request.
             let data = unsafe { bytes_from(content.data) };
-            return Some(Some(String::from_utf8_lossy(data).into_owned()));
+            return Some(Some(String::from_utf8_lossy(&data).into_owned()));
         }
     }
     None
@@ -388,15 +462,33 @@ fn sanitize_clipboard(text: &str) -> String {
         .collect()
 }
 
-unsafe fn bytes_from(value: ffi::GhosttyString) -> &'static [u8] {
+/// Copy a string libghostty borrowed for the current call.
+///
+/// The bytes are only valid for that call, and no Rust lifetime expresses it,
+/// so this copies rather than returning a slice the type system would let a
+/// caller keep.
+///
+/// # Safety
+///
+/// `value.ptr` must be readable for `value.len` bytes for the duration of the
+/// call. The app passes a string libghostty borrowed for the current call; the
+/// tests pass locals that outlive theirs.
+unsafe fn bytes_from(value: ffi::GhosttyString) -> Vec<u8> {
     if value.ptr.is_null() || value.len == 0 {
-        return &[];
+        return Vec::new();
     }
-    unsafe { std::slice::from_raw_parts(value.ptr, value.len) }
+    // SAFETY: the caller guarantees `value.ptr` is readable for `value.len`
+    // bytes; the copy finishes before the borrow ends.
+    unsafe { std::slice::from_raw_parts(value.ptr, value.len).to_vec() }
 }
 
+// SAFETY: `value` must be a `GhosttyString` libghostty borrowed for the current
+// call; the bytes are copied into the returned `String` before it ends.
 unsafe fn string_from(value: ffi::GhosttyString) -> String {
-    String::from_utf8_lossy(unsafe { bytes_from(value) }).into_owned()
+    // SAFETY: the string is live for this call and the copy finishes before the
+    // borrow ends.
+    let bytes = unsafe { bytes_from(value) };
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn percent_of(percent: i8) -> Option<u8> {
@@ -491,6 +583,14 @@ impl Vt {
         });
         let userdata = host.as_mut() as *mut Host as *mut c_void;
 
+        // SAFETY: every out-parameter is a local the callee initializes, NULL selects
+        // the documented default allocator, and each handle is owned by the returned Vt
+        // and freed in `Drop`. `userdata` is the Host Box, whose heap allocation does
+        // not move when the Box moves into `Self`, and the Host outlives the terminal
+        // handle because `Drop` frees the terminal first. The callback pointers are
+        // C-ABI `fn` items that live for the process. A failed `check` panics rather
+        // than returning a half-built Vt, leaking the handles it had already made
+        // instead of leaving a live terminal pointed at a dropped Host.
         unsafe {
             let mut term: ffi::GhosttyTerminal = std::ptr::null_mut();
             check(
@@ -616,6 +716,9 @@ impl Vt {
         let fg: ffi::GhosttyColorRgb = fg.into();
         let bg: ffi::GhosttyColorRgb = bg.into();
         let palette: [ffi::GhosttyColorRgb; 256] = std::array::from_fn(|i| palette[i].into());
+        // SAFETY: each value pointer is a local that outlives its call, the palette
+        // holds exactly the 256 entries that option requires, and `self.term` is the
+        // live terminal owned by this Vt.
         unsafe {
             ffi::ghostty_terminal_set(
                 self.term,
@@ -643,12 +746,18 @@ impl Vt {
 
     /// Feed bytes from the pty (or anywhere else) into the terminal.
     pub fn write(&mut self, bytes: &[u8]) {
+        // SAFETY: `bytes` is readable for `bytes.len()` bytes for the whole call, and
+        // `self.term` is the live handle this Vt owns. `Vt` is not `Send`, so this runs
+        // on the one thread that owns the terminal and no callback can run concurrently.
         unsafe {
             ffi::ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len());
         }
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
+        // SAFETY: `self.term` and `self.mouse_encoder` are live handles owned by this
+        // Vt, and `size` is a local of the exact struct type the option documents, with
+        // its `size` field set so libghostty knows its length.
         unsafe {
             let _ = ffi::ghostty_terminal_resize(self.term, cols, rows, cell_w, cell_h);
             // The mouse encoder turns surface points into cells, so it needs the same
@@ -702,6 +811,11 @@ impl Vt {
 
     /// The OSC 8 hyperlink attached to a viewport cell, if the program set one.
     pub fn hyperlink_at(&self, x: u16, y: u16) -> Option<String> {
+        // SAFETY: `self.term` is live; `point`'s tag selects the `coordinate` union
+        // member that was just initialized; `reference` is a default local the callee
+        // fills and this code only reads back; the size query then allocates exactly
+        // `len` bytes for the second call, and the URI is copied into a `String` before
+        // this returns.
         unsafe {
             let point = ffi::GhosttyPoint {
                 tag: ffi::GHOSTTY_POINT_TAG_VIEWPORT,
@@ -741,6 +855,9 @@ impl Vt {
                 delta_prompt: delta,
             },
         };
+        // SAFETY: the viewport is a by-value tagged union whose tag selects the
+        // `delta_prompt` member that was initialized, and `self.term` is the live
+        // terminal owned by this Vt.
         unsafe {
             let _ = ffi::ghostty_terminal_scroll_viewport(self.term, viewport);
         }
@@ -755,6 +872,8 @@ impl Vt {
     /// Keep `lines` rows of scrollback, or no line limit at all. The byte budget is always
     /// lifted from libghostty-vt's 10 KB default, which is barely a page.
     pub fn set_scrollback(&mut self, lines: Option<u32>) {
+        // SAFETY: both options take a `size_t*`, and each pointer is to a local that
+        // outlives its call; `self.term` is the live terminal.
         unsafe {
             let bytes = usize::MAX;
             ffi::ghostty_terminal_set(
@@ -774,6 +893,10 @@ impl Vt {
     /// Start (or restart) a scrollback search. Matches are ASCII
     /// case-insensitive, as libghostty-vt defines them.
     pub fn search_start(&mut self, needle: &str) -> bool {
+        // SAFETY: `self.search` is null only before the first search, and
+        // `ghostty_search_new` then binds a new search to the live `self.term` and
+        // stores it for `Drop`; the needle option copies its bytes, so `string` only
+        // has to live for this call.
         unsafe {
             if self.search.is_null()
                 && ffi::ghostty_search_new(std::ptr::null(), &mut self.search, self.term)
@@ -799,6 +922,8 @@ impl Vt {
         if self.search.is_null() {
             return true;
         }
+        // SAFETY: the null check above proves `self.search` is the live search owned by
+        // this Vt, and `status` is a local out-parameter of the documented type.
         unsafe {
             for _ in 0..64 {
                 let mut status: ffi::GhosttySearchStatus = ffi::GHOSTTY_SEARCH_STATUS_RUNNING;
@@ -825,6 +950,8 @@ impl Vt {
         if self.search.is_null() {
             return (0, None);
         }
+        // SAFETY: `self.search` was null-checked and is live, and both out parameters
+        // are `usize` locals, which is the `size_t` this data kind expects.
         unsafe {
             let mut total = 0usize;
             let mut index = 0usize;
@@ -847,6 +974,8 @@ impl Vt {
         if self.search.is_null() {
             return false;
         }
+        // SAFETY: `self.search` was null-checked above and is a live search owned by
+        // this Vt for the whole call.
         let result = unsafe {
             if forward {
                 ffi::ghostty_search_select_next(self.search)
@@ -863,6 +992,8 @@ impl Vt {
         if self.search.is_null() {
             return;
         }
+        // SAFETY: `self.search` was null-checked and is live; a null value is the
+        // documented way to clear the needle.
         unsafe {
             let _ = ffi::ghostty_search_set(
                 self.search,
@@ -878,6 +1009,9 @@ impl Vt {
         if self.search.is_null() {
             return Vec::new();
         }
+        // SAFETY: `self.search` and `self.term` are live; `selection` is a caller-owned
+        // snapshot whose grid refs are only valid until the next mutating terminal
+        // call, and they are converted here without one.
         unsafe {
             let mut selection = ffi::GhosttySelection::default();
             if ffi::ghostty_search_get(
@@ -934,6 +1068,8 @@ impl Vt {
     /// The viewport's position over the scrollback, for drawing a scrollbar.
     pub fn scrollbar(&self) -> Option<Scrollbar> {
         let mut bar = ffi::GhosttyTerminalScrollbar::default();
+        // SAFETY: `bar` is a local out-parameter of the struct type the data kind
+        // documents, and `self.term` is the live terminal.
         let result = unsafe {
             ffi::ghostty_terminal_get(
                 self.term,
@@ -951,6 +1087,8 @@ impl Vt {
     /// Whether the viewport tracks the live terminal rather than scrolled-back history.
     pub fn viewport_active(&self) -> bool {
         let mut active = false;
+        // SAFETY: `active` is a local `bool` out-parameter and `self.term` is the live
+        // terminal.
         let result = unsafe {
             ffi::ghostty_terminal_get(
                 self.term,
@@ -983,6 +1121,12 @@ impl Vt {
             self.last_total = Some(bar.total);
         }
         self.grid.offset = self.evicted.saturating_add(bar.map_or(0, |bar| bar.offset));
+        // SAFETY: `self.render` is the live render state created against `self.term`;
+        // `update` is the only mutating terminal call in this block and it captures the
+        // frame into the render state before the rows below are read. `self.rows_iter`
+        // and `self.cells` are handles this Vt owns and are re-bound to `self.render`
+        // before any row is read, so no row outlives that binding; the sized locals are
+        // written by libghostty before they are read.
         unsafe {
             // Per-frame path: a failed update must not take the whole app down.
             if ffi::ghostty_render_state_update(self.render, self.term) != ffi::GHOSTTY_SUCCESS {
@@ -1123,6 +1267,8 @@ impl Vt {
             mode: mode(number, false),
             value: false,
         };
+        // SAFETY: `config` is a local whose `mode` field is initialized as this data
+        // kind requires, and `self.term` is the live terminal.
         let result = unsafe {
             ffi::ghostty_terminal_get(
                 self.term,
@@ -1157,6 +1303,10 @@ impl Vt {
         y: f32,
         mods: ffi::GhosttyMods,
     ) -> Vec<u8> {
+        // SAFETY: `self.mouse_encoder` and `self.mouse_event` are live handles owned by
+        // this Vt, each setter takes the value shape its header documents, and `buf` is
+        // a local array the encoder is told is exactly `buf.len()` bytes; the retry
+        // buffer is sized from the length the encoder reports.
         unsafe {
             if action != ffi::GHOSTTY_MOUSE_ACTION_MOTION {
                 let _ = ffi::ghostty_mouse_encoder_set_from_terminal(self.mouse_encoder, self.term);
@@ -1208,11 +1358,18 @@ impl Vt {
         }
     }
 
+    // SAFETY: the caller must have positioned the row iterator, bound to the live
+    // render state, on `y`, with `cols == self.grid.cols` and `y < self.grid.rows`,
+    // so every cell index below stays inside `grid.cells`.
     unsafe fn read_row_cells(&mut self, y: u16, cols: usize, default_fg: Rgb, default_bg: Rgb) {
         // Mode 2027 decides whether a cluster is laid out as one grapheme or as
         // its separate codepoints; measuring with the wrong rule marks a VS16
         // heart as wide when the terminal gives it one column.
         let clusters = self.mode_enabled(2027);
+        // SAFETY: the caller guarantees the iterator handles are bound to the current
+        // render state and positioned on this row; every buffer passed to libghostty is
+        // a local sized to its capacity, and the codepoint array is only indexed below
+        // its length.
         unsafe {
             let r = ffi::ghostty_render_state_row_get(
                 self.rows_iter,
@@ -1370,6 +1527,8 @@ impl Vt {
                 delta: delta as isize,
             },
         };
+        // SAFETY: the viewport is a by-value tagged union whose tag selects the `delta`
+        // member that was initialized, and `self.term` is the live terminal.
         unsafe {
             let _ = ffi::ghostty_terminal_scroll_viewport(self.term, viewport);
         }
@@ -1381,6 +1540,8 @@ impl Vt {
             tag: ffi::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP,
             value: ffi::GhosttyTerminalScrollViewportValue { _padding: [0, 0] },
         };
+        // SAFETY: a TOP request reads no value, and the padding member is initialized,
+        // which makes it a valid member of the union; `self.term` is the live terminal.
         unsafe {
             let _ = ffi::ghostty_terminal_scroll_viewport(self.term, viewport);
         }
@@ -1397,6 +1558,8 @@ impl Vt {
             tag: ffi::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM,
             value: ffi::GhosttyTerminalScrollViewportValue { _padding: [0, 0] },
         };
+        // SAFETY: a BOTTOM request reads no value, and the padding member is
+        // initialized; `self.term` is the live terminal.
         unsafe {
             let _ = ffi::ghostty_terminal_scroll_viewport(self.term, viewport);
         }
@@ -1404,6 +1567,9 @@ impl Vt {
     }
 
     pub fn encode_key(&mut self, ev: &rune::KeyEvent, base: Option<char>) -> Vec<u8> {
+        // SAFETY: `self.key_encoder` and `self.term` are live handles owned by this Vt,
+        // and `as_alt` is a local of the exact type the option expects, kept alive for
+        // the call.
         unsafe {
             let _ = ffi::ghostty_key_encoder_set_from_terminal(self.key_encoder, self.term);
             // GhosttyOptionAsAlt is a c_uint; passing a u8 pointer made
@@ -1426,6 +1592,11 @@ impl Vt {
 
 impl Drop for Vt {
     fn drop(&mut self) {
+        // SAFETY: each handle was created by the matching `_new` call in `Vt::new` and
+        // is freed exactly once here; the search may be null and the frees accept null.
+        // The row readers go before the render state and the terminal last, while the
+        // Host field is still alive, so a callback during the free still sees live
+        // userdata.
         unsafe {
             ffi::ghostty_render_state_row_cells_free(self.cells);
             ffi::ghostty_render_state_row_iterator_free(self.rows_iter);
@@ -1463,6 +1634,10 @@ fn check(result: ffi::GhosttyResult, what: &str) {
 /// OSC 133 shell integration: remember the command line at OUTPUT_START and
 /// report the exit at COMMAND_END, so the host can notify only when a command
 /// actually finishes.
+// SAFETY: libghostty calls this during a VT write on the thread that owns the
+// Vt, with the Host registered in `Vt::new` as userdata. The event and its two
+// strings are borrowed for this call and copied before it returns; no path here
+// may panic into C.
 unsafe extern "C" fn on_semantic_prompt(
     _terminal: ffi::GhosttyTerminal,
     userdata: *mut c_void,
@@ -1471,6 +1646,9 @@ unsafe extern "C" fn on_semantic_prompt(
     if userdata.is_null() || event.is_null() {
         return;
     }
+    // SAFETY: `userdata` and `event` were null-checked above and point at the Host
+    // and the event borrowed for this call; the closure below only slices the
+    // command and error strings, after checking their pointer and length.
     unsafe {
         let host = &mut *(userdata as *mut Host);
         let event = &*event;
@@ -1570,6 +1748,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
+            // SAFETY: the request and its contents are locals in this test that outlive the
+            // call.
             unsafe { clipboard_text(&write) },
             Some(Some("hello".into()))
         );
@@ -1580,6 +1760,8 @@ mod tests {
             contents_len: 0,
             ..Default::default()
         };
+        // SAFETY: the request has a null contents pointer and zero length, so the call
+        // returns before it slices anything.
         assert_eq!(unsafe { clipboard_text(&empty) }, Some(None));
 
         let other = ffi::GhosttyClipboardContent {
@@ -1595,12 +1777,17 @@ mod tests {
             contents_len: 1,
             ..Default::default()
         };
+        // SAFETY: the request and its contents are locals in this test that outlive the
+        // call.
         assert_eq!(unsafe { clipboard_text(&image) }, None);
     }
 
     // Bindgen maps the C enum to u32 on Apple platforms and i32 on Windows.
     static REPLY_RESULT: AtomicI64 = AtomicI64::new(i64::MAX);
 
+    // SAFETY: test-only reply shim with the C signature the request expects;
+    // `reply` is null-checked before the deref, and storing an atomic cannot panic
+    // into C.
     unsafe extern "C" fn record_reply(
         _write: *const ffi::GhosttyClipboardWrite,
         reply: *const ffi::GhosttyClipboardWriteReply,
@@ -1608,6 +1795,8 @@ mod tests {
         if reply.is_null() {
             return;
         }
+        // SAFETY: `reply` was null-checked above and points at the reply struct the
+        // caller keeps alive for the call.
         REPLY_RESULT.store(unsafe { (*reply).result } as i64, Ordering::SeqCst);
     }
 
@@ -1615,6 +1804,8 @@ mod tests {
     /// for requests that are refused before the real clipboard is opened.
     fn clipboard_reply(write: ffi::GhosttyClipboardWrite) -> ffi::GhosttyClipboardWriteResult {
         REPLY_RESULT.store(i64::MAX, Ordering::SeqCst);
+        // SAFETY: the request and its contents are locals of this test that outlive the
+        // direct call; the null userdata is ignored by this callback.
         unsafe { on_clipboard_write(std::ptr::null_mut(), std::ptr::null_mut(), &write) };
         REPLY_RESULT.load(Ordering::SeqCst) as ffi::GhosttyClipboardWriteResult
     }

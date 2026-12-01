@@ -8,6 +8,9 @@ All notable changes to Sash are recorded here. The format follows
 
 ### Added
 
+- Contributor documentation: `docs/coding-standards.md` records the code,
+  security, test and review rules, with an `AGENTS.md` quick reference for
+  coding agents and an `.editorconfig`.
 - Split panes are resizable by dragging their divider and zoomable with
   `⌘⇧Return`; split trees, ratios and focus are restored across launches.
 - A shell that exits closes its pane; the last pane closes the tab and the last
@@ -80,6 +83,8 @@ All notable changes to Sash are recorded here. The format follows
 
 ### Changed
 
+- Building from source now requires Rust 1.88: the MSRV rises for let-chains in
+  edition 2024, and `Cargo.toml`, the README and CONTRIBUTING agree on it.
 - Build libghostty-vt 1.0.2 from the pinned stable source with Zig, replacing
   the nightly prebuilt binary.
 - Update Rune to the 2026-11-29 dev revision (`79a187d`), adding public

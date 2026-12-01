@@ -357,7 +357,9 @@ fn boundaries_at(node: &Node, area: Rect, gap: f32, path: &mut Vec<bool>, out: &
     });
     path.push(false);
     boundaries_at(first, a, gap, path, out);
-    *path.last_mut().unwrap() = true;
+    if let Some(last) = path.last_mut() {
+        *last = true;
+    }
     boundaries_at(second, b, gap, path, out);
     path.pop();
 }

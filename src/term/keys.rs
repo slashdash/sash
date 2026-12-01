@@ -38,6 +38,13 @@ pub(crate) fn encode(vt: &mut Vt, ev: &KeyEvent, base: Option<char>) -> Vec<u8> 
     let mods = mods_bits(ev.mods);
     let (encoder, event, key_text) = vt.raw();
 
+    // SAFETY: `encoder`, `event` and `key_text` come from `vt.raw()`, whose
+    // `&mut Vt` borrow keeps them live for this block. Each option value points
+    // at a local that outlives its `set` call, which reads it immediately. `buf`
+    // and `big` are owned buffers passed with their exact lengths; libghostty
+    // writes at most that many bytes and reports the needed size in `written` on
+    // `OUT_OF_SPACE`. The event keeps the `key_text` pointer without copying, so
+    // `fill_text` rewrites it before each encode and nothing reads it in between.
     unsafe {
         // libghostty only adds the Alt escape prefix when DEC mode 1036 is on,
         // which a shell may never enable, so option-as-alt alone would yield the
@@ -478,6 +485,8 @@ mod tests {
         let mut key_text = Vec::new();
         let text = fill_text(&mut key_text, Some("é"));
         assert_eq!(
+            // SAFETY: `fill_text` pointed `text` at `key_text`, so `ptr` covers
+            // `len` initialised bytes that live as long as `key_text`.
             unsafe { std::slice::from_raw_parts(text.ptr, text.len) },
             "é".as_bytes()
         );
@@ -494,6 +503,8 @@ mod tests {
 
         let text = fill_text(&mut key_text, Some("a"));
         assert_eq!(
+            // SAFETY: `fill_text` pointed `text` at `key_text`, so `ptr` covers
+            // `len` initialised bytes that live as long as `key_text`.
             unsafe { std::slice::from_raw_parts(text.ptr, text.len) },
             b"a"
         );

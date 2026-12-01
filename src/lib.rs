@@ -66,6 +66,9 @@ pub fn handle() -> Option<&'static AppHandle<Sash>> {
 }
 
 fn init() -> Sash {
+    // `run` sets `BOOT` before `App::new` and `HANDLE` before `app.run()`, so
+    // the first view always sees both; a miss means the boot order broke, not
+    // that the file is bad.
     let boot = BOOT.get().expect("boot");
     Sash::new(
         boot.cfg.clone(),

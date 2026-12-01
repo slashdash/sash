@@ -101,8 +101,14 @@ pub fn watch_display_changes(waker: rune::Waker) {
         DISPLAYS_CHANGED.store(true, Ordering::Release);
         waker();
     });
-    // SAFETY: registration runs on the main thread. AppKit copies the block and
-    // owns the observer token for the life of the process, so both may be leaked.
+    // SAFETY: `MainThreadMarker` above proves this is the main thread, which is
+    // where AppKit's notification centre is used. `center`, `name` and `block`
+    // are locals alive across the whole call and are passed as borrowed pointers
+    // only; the centre copies the block, so the closure outlives this stack frame
+    // and its captured `waker` stays valid. The system retains the returned
+    // observer token, and nothing removes the observer, so the watch lasts for
+    // the process; forgetting our reference is safe and `WATCHING` keeps this to
+    // one registration.
     unsafe {
         let center: Retained<AnyObject> = msg_send![class!(NSNotificationCenter), defaultCenter];
         let name = NSString::from_str("NSApplicationDidChangeScreenParametersNotification");
@@ -143,7 +149,6 @@ pub fn set_panel_level(always_on_top: bool) {
 /// that display's physical top edge (or its menu bar), in AppKit points. Returns
 /// false before the panel's native window exists, so the caller can fall back to
 /// Rune's placement.
-#[allow(unsafe_code)]
 pub fn place_panel(id: u32, width: f64, height: f64, placement: PanelPlacement) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
@@ -177,10 +182,12 @@ pub fn place_panel(id: u32, width: f64, height: f64, placement: PanelPlacement) 
     true
 }
 
-#[allow(unsafe_code)]
 fn screen_number(screen: &NSScreen) -> u32 {
-    // SAFETY: AppKit calls on the main thread; `deviceDescription` and its
-    // `NSScreenNumber` value are live for the screen's lifetime.
+    // SAFETY: the only callers, `screen_from` and `displays`, reach here after
+    // `MainThreadMarker::new()` succeeded, so `NSScreen` is queried on the main
+    // thread. `deviceDescription` and `objectForKey:` return unretained,
+    // autoreleased objects that stay alive for this call because no pool is
+    // drained inside it; neither pointer escapes, only the copied scalar.
     unsafe {
         let description: *mut AnyObject = msg_send![screen, deviceDescription];
         let key = NSString::from_str("NSScreenNumber");

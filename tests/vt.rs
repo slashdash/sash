@@ -233,7 +233,10 @@ fn a_foreground_child_is_detected() {
     let mut command = CommandBuilder::new("/bin/sh");
     command.args(["-c", "set -m; sleep 30; true"]);
     let pty = Pty::spawn(command, 40, 12, 8, 16, "test".into(), waker).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !pty.has_running_command() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     eprintln!(
         "shell={:?} fg={:?} busy={}",
         pty.pid(),

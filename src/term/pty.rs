@@ -148,6 +148,9 @@ impl Pty {
     #[cfg(unix)]
     pub fn foreground_pgid(&self) -> Option<u32> {
         let fd = self.master.as_raw_fd()?;
+        // SAFETY: `fd` is the master pty descriptor owned by `self.master`, which
+        // the `&self` borrow keeps open for the call; `tcgetpgrp` only reads the
+        // terminal's foreground group and takes no ownership of the descriptor.
         let pgid = unsafe { libc::tcgetpgrp(fd) };
         (pgid > 0).then_some(pgid as u32)
     }
