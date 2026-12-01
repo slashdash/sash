@@ -6,6 +6,8 @@ All notable changes to Sash are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-02
+
 ### Added
 
 - Contributor documentation: `docs/coding-standards.md` records the code,

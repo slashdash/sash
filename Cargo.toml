@@ -1,6 +1,6 @@
 [package]
 name = "sash"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A Quake-style drop-down terminal for macOS, built with Rune and libghostty-vt"
 license = "MIT"

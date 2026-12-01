@@ -13,7 +13,7 @@ item, global shortcut, window plumbing) and
 [libghostty-vt](https://lib.ghostty.org/vt/) (Ghostty's terminal emulation core).
 Rune draws the frame; libghostty-vt owns every byte of terminal state.
 
-> **Status: 0.1.0, pre-1.0.** Test builds are ad-hoc signed, not notarized, and
+> **Status: 0.2.0, pre-1.0.** Test builds are ad-hoc signed, not notarized, and
 > macOS asks each machine to approve them once. See [Install](#install).
 
 ## Features
