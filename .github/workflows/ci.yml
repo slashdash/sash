@@ -37,7 +37,7 @@ jobs:
           version: 0.17.1
 
       - name: Cache libghostty-vt
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             vendor/ghostty-vt
@@ -87,7 +87,7 @@ jobs:
           version: 0.17.1
 
       - name: Cache libghostty-vt
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             vendor/ghostty-vt
@@ -131,7 +131,7 @@ jobs:
           version: 0.17.1
 
       - name: Cache libghostty-vt
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             vendor/ghostty-vt
